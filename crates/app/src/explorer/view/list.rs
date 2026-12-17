@@ -640,11 +640,12 @@ impl Explorer {
         let allowed = self.media_ok(&dir, cx);
         let thumb_px = (thumbnails && self.display.show_thumbnails).then(|| self.thumbnail_px());
         // A folder shows the pictures it holds (#324) in the icons view from medium icons up, with
-        // thumbnails on, and only on local disks: it reads the folder, which a network share or a
-        // cloud folder must not be made to do for every subfolder shown.
+        // thumbnails on; on local disks, and on network locations only when "Thumbnails on
+        // network locations" is on (the same choice the files' thumbnails follow: listing every
+        // subfolder of a share isn't what the setting off asks for). A cloud folder is never read.
         let folder_px = thumb_px
             .filter(|_| self.icons.size >= crate::explorer::IconSize::MEDIUM)
-            .filter(|_| self.media_is_local(&dir, cx));
+            .filter(|_| self.media_ok(&dir, cx));
         // Known folders (Desktop, Downloads...) show their own icon instead (#915). Those found by
         // their desktop.ini are marked folders, which show none anyway.
         let known = folder_px.map(|_| KnownHere::new(&dir, &self.places));
