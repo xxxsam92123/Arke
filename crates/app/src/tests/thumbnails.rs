@@ -1448,6 +1448,292 @@ fn thumbnails_over_the_network_wait_for_a_copy_there(cx: &mut TestAppContext) {
     });
 }
 
+/// A folder's pictures on a share go through the network lane too: one folder is read at a time
+/// from a server, and a server that stops answering holds that one folder and no more (#1606).
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "UNC paths")]
+fn a_share_is_read_one_folder_at_a_time(cx: &mut TestAppContext) {
+    let dir = r"\\nas-folders\share";
+    let bytes = png_bytes(40, 30);
+    let names = ["A", "B", "C"];
+    let fs = FakeFs::new();
+    fs.insert_dir(
+        dir,
+        names.iter().map(|name| picture_folder(name, 1)).collect(),
+    );
+    for name in names {
+        let folder = Path::new(dir).join(name);
+        fs.insert_dir(&folder, vec![file("a.png", bytes.len() as u64)]);
+        let picture = folder.join("a.png");
+        fs.set_content(&picture, bytes.clone());
+        // The server doesn't answer.
+        fs.hang(&picture);
+    }
+    let (view, cx) = setup(cx, Arc::clone(&fs), Arc::new(FakeShell::default()), dir);
+    wait_until(cx, &view, "load", loaded(dir));
+    network_thumbnails_on(cx);
+    cx.simulate_keystrokes("ctrl-shift-2");
+    draw_with_clock(cx, "a read under way", |_| !fs.read_paths().is_empty());
+    for _ in 0..40 {
+        cx.executor().advance_clock(Duration::from_millis(50));
+        draw_frames(cx, 1);
+    }
+    assert_eq!(
+        fs.most_reads_at_once(),
+        1,
+        "one read of the server, hung: {:?}",
+        fs.read_paths()
+    );
+    assert_eq!(
+        fs.read_paths().len(),
+        1,
+        "one folder's read, hung: {:?}",
+        fs.read_paths()
+    );
+
+    fs.release_all();
+    let pictures: Vec<(PathBuf, MediaKind)> = names
+        .iter()
+        .map(|name| (Path::new(dir).join(name), MediaKind::FolderPictures))
+        .collect();
+    draw_with_clock(cx, "every folder's pictures", |cx| {
+        let loaded = view.update(cx, |v, cx| v.media.read(cx).loaded());
+        pictures.iter().all(|picture| loaded.contains(picture))
+    });
+    assert_eq!(fs.most_reads_at_once(), 1, "one at a time all along");
+}
+
+/// Two servers that don't answer can't hold up a local folder's pictures on its icon: the
+/// folder-pictures loader has three threads, as many as the network lane lets run at once
+/// (#1606), so two hung reads leave a third one for the local disks.
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "UNC paths")]
+fn two_silent_servers_dont_hold_up_local_folder_pictures(cx: &mut TestAppContext) {
+    let bytes = png_bytes(40, 30);
+    let a_dir = r"\\nas-folders-d\share";
+    let b_dir = r"\\nas-folders-e\share";
+    let local_dir = r"C:\folders-local";
+    let fs = FakeFs::new();
+    for (dir, name) in [(a_dir, "A"), (b_dir, "B"), (local_dir, "Local")] {
+        let folder = Path::new(dir).join(name);
+        fs.insert_dir(dir, vec![picture_folder(name, 1)]);
+        fs.insert_dir(&folder, vec![file("a.png", bytes.len() as u64)]);
+        fs.set_content(folder.join("a.png"), bytes.clone());
+    }
+    let a_pic = Path::new(a_dir).join("A").join("a.png");
+    let b_pic = Path::new(b_dir).join("B").join("a.png");
+    // The two servers don't answer.
+    fs.hang(&a_pic);
+    fs.hang(&b_pic);
+    let shell = Arc::new(FakeShell::default());
+    arke_core::fs::mark_ui_thread();
+    rust_i18n::set_locale("en");
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        crate::text_input::bind_keys(cx);
+        crate::explorer::bind_keys(cx);
+        crate::workspace::bind_keys(cx);
+        crate::palette::bind_keys(cx);
+    });
+    let (a_view, a_window) = open_pane(cx, Arc::clone(&fs), Arc::clone(&shell), a_dir);
+    let (b_view, b_window) = open_pane(cx, Arc::clone(&fs), Arc::clone(&shell), b_dir);
+    let (local_view, local_window) = open_pane(cx, Arc::clone(&fs), shell, local_dir);
+    let mut a_cx = VisualTestContext::from_window(a_window.into(), &*cx);
+    let mut b_cx = VisualTestContext::from_window(b_window.into(), &*cx);
+    let mut local_cx = VisualTestContext::from_window(local_window.into(), &*cx);
+    wait_until(&mut a_cx, &a_view, "server A loads", loaded(a_dir));
+    wait_until(&mut b_cx, &b_view, "server B loads", loaded(b_dir));
+    wait_until(&mut local_cx, &local_view, "local loads", loaded(local_dir));
+    network_thumbnails_on(&mut a_cx);
+    a_cx.simulate_keystrokes("ctrl-shift-2");
+    b_cx.simulate_keystrokes("ctrl-shift-2");
+    let windows = [a_window.into(), b_window.into(), local_window.into()];
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !(fs.read_paths().contains(&a_pic) && fs.read_paths().contains(&b_pic)) {
+        assert!(
+            Instant::now() < deadline,
+            "both servers' folder pictures start: {:?}",
+            fs.read_paths()
+        );
+        a_cx.executor().advance_clock(Duration::from_millis(50));
+        draw_windows(&mut a_cx, &windows, 1);
+    }
+    assert_eq!(
+        fs.most_reads_at_once(),
+        2,
+        "two reads hung at once: {:?}",
+        fs.read_paths()
+    );
+    // The local folder's pictures load while both servers still hang.
+    local_cx.simulate_keystrokes("ctrl-shift-2");
+    let local_folder = (
+        Path::new(local_dir).join("Local"),
+        MediaKind::FolderPictures,
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let loaded = local_view.update(&mut local_cx, |v, cx| v.media.read(cx).loaded());
+        if loaded.contains(&local_folder) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "local folder's pictures while two servers hang: {loaded:?}"
+        );
+        a_cx.executor().advance_clock(Duration::from_millis(50));
+        draw_windows(&mut a_cx, &windows, 1);
+    }
+    fs.release_all();
+    let a_folder = (Path::new(a_dir).join("A"), MediaKind::FolderPictures);
+    let b_folder = (Path::new(b_dir).join("B"), MediaKind::FolderPictures);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let a_loaded = a_view.update(&mut a_cx, |v, cx| v.media.read(cx).loaded());
+        let b_loaded = b_view.update(&mut b_cx, |v, cx| v.media.read(cx).loaded());
+        if a_loaded.contains(&a_folder) && b_loaded.contains(&b_folder) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the servers' folder pictures once they answer: {a_loaded:?} {b_loaded:?}"
+        );
+        a_cx.executor().advance_clock(Duration::from_millis(50));
+        draw_windows(&mut a_cx, &windows, 1);
+    }
+}
+
+/// Opens one more window with an explorer pane on `start`, as [`setup`] does for the first.
+fn open_pane(
+    cx: &mut TestAppContext,
+    fs: Arc<FakeFs>,
+    shell: Arc<FakeShell>,
+    start: &str,
+) -> (Entity<Explorer>, gpui::WindowHandle<PaneHost>) {
+    let services = Services {
+        fs,
+        shell,
+        remotes: crate::remote_shell::test_remotes(),
+    };
+    let start = PathBuf::from(start);
+    let window = cx.add_window(move |window, cx| {
+        use gpui::AppContext as _;
+        let view = cx.new(|cx| Explorer::new(services, start, None, Instant::now(), window, cx));
+        let focus_lost =
+            cx.on_focus_lost(window, |_, window, _| crate::workspace::focus_lost(window));
+        PaneHost {
+            view,
+            title: crate::explorer::TitleLayout::default(),
+            _focus_lost: focus_lost,
+        }
+    });
+    let view = cx.update(|cx| window.read(cx).unwrap().view.clone());
+    (view, window)
+}
+
+/// Draws `count` frames of every window in `windows`, giving background work time to deliver.
+fn draw_windows(cx: &mut VisualTestContext, windows: &[gpui::AnyWindowHandle], count: usize) {
+    for _ in 0..count {
+        for &window in windows {
+            let mut wcx = VisualTestContext::from_window(window, &cx.cx);
+            wcx.update(|window, _| window.refresh());
+            wcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+/// On a network location a folder's pictures skip the candidates above the network limit: a
+/// picture isn't read, nor handed to Windows for a provider's picture; the small ones show
+/// (#1606).
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "UNC paths")]
+fn big_pictures_are_not_read_in_a_network_folder(cx: &mut TestAppContext) {
+    let dir = r"\\nas-folders-b\share";
+    let orders = Path::new(dir).join("Orders");
+    let bytes = png_bytes(30, 30);
+    let fs = FakeFs::new();
+    fs.insert_dir(dir, vec![picture_folder("Orders", 1)]);
+    fs.insert_dir(
+        &orders,
+        vec![
+            file("big.png", 20 << 20),
+            file("small.png", bytes.len() as u64),
+            file("big.3mf", 20 << 20),
+            file("small.3mf", 100),
+        ],
+    );
+    for name in ["big.png", "small.png"] {
+        fs.set_content(orders.join(name), bytes.clone());
+    }
+    let shell = Arc::new(FakeShell::default());
+    let (view, cx) = setup(cx, Arc::clone(&fs), Arc::clone(&shell), dir);
+    wait_until(cx, &view, "load", loaded(dir));
+    network_thumbnails_on(cx);
+    cx.simulate_keystrokes("ctrl-shift-2");
+    let folder = (orders.clone(), MediaKind::FolderPictures);
+    draw_until(cx, "the folder's pictures", |cx| {
+        view.update(cx, |v, cx| v.media.read(cx).loaded())
+            .contains(&folder)
+    });
+    draw_frames(cx, 10);
+    assert_eq!(
+        fs.read_paths(),
+        [orders.join("small.png")],
+        "the big picture is never read"
+    );
+    assert_eq!(
+        shell.video_thumbs.lock().as_slice(),
+        [orders.join("small.3mf")],
+        "the big model is never asked of Windows"
+    );
+}
+
+/// Nothing is read for a folder's pictures on a server while Arke copies from or to it: the copy
+/// has the line. The pictures come once it is done (#1606).
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "UNC paths")]
+fn folder_pictures_over_the_network_wait_for_a_copy_there(cx: &mut TestAppContext) {
+    let dir = r"\\nas-folders-c\share";
+    let trip = Path::new(dir).join("Trip");
+    let bytes = png_bytes(40, 30);
+    let fs = FakeFs::new();
+    fs.insert_dir(dir, vec![picture_folder("Trip", 1)]);
+    fs.insert_dir(&trip, vec![file("a.png", bytes.len() as u64)]);
+    fs.set_content(trip.join("a.png"), bytes);
+    let (view, cx) = setup(cx, Arc::clone(&fs), Arc::new(FakeShell::default()), dir);
+    wait_until(cx, &view, "load", loaded(dir));
+    // A copy of a file from the server is running.
+    let progress = crate::shell::OpProgress::default();
+    let claim = crate::op_queue::Claim::new(
+        Vec::new(),
+        [trip.join("a.png").as_path()],
+        crate::op_queue::Load::Heavy,
+    );
+    let copy = crate::op_queue::enter(claim, false, &progress, || false).expect("starts at once");
+    network_thumbnails_on(cx);
+    cx.simulate_keystrokes("ctrl-shift-2");
+    for _ in 0..40 {
+        cx.executor().advance_clock(Duration::from_millis(50));
+        draw_frames(cx, 1);
+    }
+    assert!(
+        picture_reads("\\\\nas-folders-c").is_empty(),
+        "folder listed while a copy runs: {:?}",
+        picture_reads("\\\\nas-folders-c")
+    );
+    assert!(
+        fs.read_paths().is_empty(),
+        "read while a copy runs: {:?}",
+        fs.read_paths()
+    );
+    drop(copy);
+    let folder = (trip, MediaKind::FolderPictures);
+    draw_with_clock(cx, "the folder's pictures after the copy", |cx| {
+        view.update(cx, |v, cx| v.media.read(cx).loaded())
+            .contains(&folder)
+    });
+}
+
 /// Draws `count` frames, giving background work time to deliver.
 fn draw_frames(cx: &mut VisualTestContext, count: usize) {
     for _ in 0..count {
@@ -1662,11 +1948,14 @@ fn folder_pictures_follow_the_thumbnail_setting_and_the_icon_size(cx: &mut TestA
     });
 }
 
-/// A network drive keeps its plain folder icons even with thumbnails on network locations
-/// turned on: listing every subfolder there is not what that setting asks for.
+/// A network drive's folders keep their plain icons while "Thumbnails on network locations" is
+/// off; with it on, the folder shows its pictures like folders on a local disk do, and the
+/// files' thumbnails come too.
 #[gpui::test]
 #[cfg_attr(not(windows), ignore = "written with Windows paths")]
-fn network_folders_are_not_read_for_pictures(cx: &mut TestAppContext) {
+fn network_folders_are_read_for_pictures_with_thumbnails_on_network_locations(
+    cx: &mut TestAppContext,
+) {
     let fs = FakeFs::new();
     fs.insert_dir(
         r"D:\net324",
@@ -1678,23 +1967,71 @@ fn network_folders_are_not_read_for_pictures(cx: &mut TestAppContext) {
     let shell = Arc::new(FakeShell::default());
     let (view, cx) = setup(cx, fs, shell, r"D:\net324");
     wait_until(cx, &view, "load", loaded(r"D:\net324"));
-    cx.update(|_, cx| {
-        crate::settings::SettingsStore::global(cx)
-            .update(cx, |s, cx| s.update(|st| st.network_thumbnails = true, cx));
-    });
+    set_network_thumbnails(cx, false);
     cx.simulate_keystrokes("ctrl-shift-2");
-    // The picture next to the folder is thumbnailed (so the setting works here) ...
-    draw_until(cx, "the network thumbnail", |cx| {
-        view.update(cx, |v, cx| v.media.read(cx).loaded())
-            .contains(&(PathBuf::from(r"D:\net324\p.png"), MediaKind::Thumbnail))
-    });
     draw_frames(cx, 30);
-    // ... and the folder is never read.
-    assert!(picture_reads("D:\\net324").is_empty());
+    // The setting is off: the folder is never read and keeps its plain icon.
+    assert!(picture_reads("D:\\net324").is_empty(), "the setting is off");
     assert!(
         cx.debug_bounds("folder-pictures").is_none(),
         "the plain folder icon"
     );
+
+    network_thumbnails_on(cx);
+    let folder = (PathBuf::from(r"D:\net324\Trip"), MediaKind::FolderPictures);
+    draw_until(cx, "the folder's pictures with the setting on", |cx| {
+        view.update(cx, |v, cx| v.media.read(cx).loaded())
+            .contains(&folder)
+    });
+    // The picture next to the folder is thumbnailed too (so the setting works here), and the
+    // folder's pictures are drawn on its icon. The folder's pictures went through the lane, so
+    // the thumbnail comes once the lane looks again.
+    draw_with_clock(cx, "the network thumbnail", |cx| {
+        view.update(cx, |v, cx| v.media.read(cx).loaded())
+            .contains(&(PathBuf::from(r"D:\net324\p.png"), MediaKind::Thumbnail))
+    });
+    draw_frames(cx, 10);
+    assert!(cx.debug_bounds("folder-pictures").is_some());
+}
+
+/// Files of a type Windows has a thumbnail provider for (3MF models, STL drawings) show on their
+/// folder's icon as File Explorer shows them (#324): the provider's picture is asked for in the
+/// thumbnail host; a file it makes none for is passed over for the next.
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+fn folders_of_windows_pictures_show_their_models(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\models324", vec![picture_folder("Orders", 1)]);
+    fs.insert_dir(
+        r"C:\models324\Orders",
+        vec![
+            file("a.3mf", 100),
+            file("broken.stl", 100),
+            file("part.3mf", 100),
+            file("notes.txt", 10),
+        ],
+    );
+    let shell = Arc::new(FakeShell::default());
+    let (view, cx) = setup(cx, Arc::clone(&fs), Arc::clone(&shell), r"C:\models324");
+    wait_until(cx, &view, "load", loaded(r"C:\models324"));
+    cx.simulate_keystrokes("ctrl-shift-2");
+    let expected = vec![(
+        PathBuf::from(r"C:\models324\Orders"),
+        MediaKind::FolderPictures,
+    )];
+    draw_until(cx, "the folder's pictures", |cx| {
+        view.update(cx, |v, cx| v.media.read(cx).loaded()) == expected
+    });
+    assert_eq!(
+        *shell.video_thumbs.lock(),
+        [
+            PathBuf::from(r"C:\models324\Orders\a.3mf"),
+            PathBuf::from(r"C:\models324\Orders\broken.stl"),
+            PathBuf::from(r"C:\models324\Orders\part.3mf"),
+        ],
+        "asked of Windows by name, the broken one passed over"
+    );
+    assert!(cx.debug_bounds("folder-pictures").is_some());
 }
 
 /// Only the folders on screen (and a page around) are read, a few at a time: a folder of hundreds

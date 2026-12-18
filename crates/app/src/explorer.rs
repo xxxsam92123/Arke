@@ -1789,15 +1789,15 @@ impl Explorer {
     }
 
     /// Whether `dir` is on a local disk, whatever the setting for network locations says: for
-    /// what reads folders, not only files (the pictures on a folder's icon, #324).
+    /// what reads folders, not only files (#324; the Photos view reads the headers of a
+    /// folder's pictures with it).
     pub(super) fn media_is_local(&self, dir: &Path, cx: &mut Context<Self>) -> bool {
         !arke_core::site::off_disk(dir) && self.media.update(cx, |m, _| m.media_allowed(dir))
     }
 
-    /// Whether items in `dir` may be read for thumbnails and exe icons: yes on local disks, on
-    /// network
-    /// locations only if the setting is on. Folder sizes ignore this and are never computed on
-    /// network locations.
+    /// Whether items in `dir` may be read for thumbnails, exe icons and the pictures on a
+    /// folder's icon: yes on local disks, on network locations only if the setting is on. Folder
+    /// sizes ignore this and are never computed on network locations.
     pub(super) fn media_ok(&self, dir: &Path, cx: &mut Context<Self>) -> bool {
         // Thumbnails and file icons would download every file from the server, or unpack every one
         // in an archive.

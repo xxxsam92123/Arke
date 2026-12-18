@@ -1,5 +1,6 @@
 //! The pictures a folder shows on its icon in the icons view (#324): which of its files are
-//! picked (images, and videos by a frame, #1001), and the two prints laid out over a transparent
+//! picked (images, videos by a frame (#1001), and files of a type Windows makes a thumbnail of,
+//! such as 3MF models or Office documents), and the two prints laid out over a transparent
 //! square that the folder's front flap is drawn over.
 //!
 //! Picking reads one directory listing and nothing else; the files are only named here. The
@@ -15,7 +16,9 @@
 use std::io;
 
 use crate::entry::Entry;
-use crate::filetype::{can_thumbnail, can_video_thumbnail};
+use crate::filetype::{
+    can_handler_thumbnail, can_office_thumbnail, can_thumbnail, can_video_thumbnail,
+};
 use crate::thumbs::Thumbnail;
 
 /// Pictures on a folder icon.
@@ -38,25 +41,27 @@ fn is_cover(entry: &Entry) -> bool {
 }
 
 /// The files of a folder that show on its icon, best first: at most [`MAX_CANDIDATES`] images the
-/// thumbnail pipeline can decode, or videos (#1001), whose frame Windows makes (never an
-/// online-only cloud file: reading it would download it). A `folder.*` or `cover.*` picture comes
-/// first, even a hidden one (media players hide theirs); then the images in File Explorer's name
-/// order, then the videos, skipping hidden ones: a picture costs less than a video's frame, so a
-/// folder of both shows its pictures. Looks at the first [`SCAN_LIMIT`] entries of `listing`.
-/// [`is_video`] tells the two apart.
+/// thumbnail pipeline can decode, videos (#1001), or files of a type Windows makes a thumbnail of
+/// ([`from_windows`]: 3MF models, STL and other drawings, Office documents...), always skipping
+/// online-only cloud files (reading one would download it). A `folder.*` or `cover.*` picture
+/// comes first, even a hidden one (media players hide theirs); then the images in File Explorer's
+/// name order, then the videos, then the files Windows is asked about: a picture costs less than
+/// a frame or a provider, so a folder of each kind shows its cheaper ones first. Looks at the
+/// first [`SCAN_LIMIT`] entries of `listing`. [`is_video`] and [`from_windows`] tell the kinds
+/// apart.
 pub fn pick(listing: impl IntoIterator<Item = io::Result<Entry>>) -> Vec<Entry> {
-    let mut found: Vec<(bool, bool, Entry)> = listing
+    let mut found: Vec<(bool, u8, Entry)> = listing
         .into_iter()
         .take(SCAN_LIMIT)
         .filter_map(Result::ok)
-        .filter(|entry| can_thumbnail(entry) || is_video(entry))
-        .map(|entry| (is_cover(&entry), is_video(&entry), entry))
+        .filter(|entry| can_thumbnail(entry) || is_video(entry) || from_windows(entry))
+        .map(|entry| (is_cover(&entry), rank(&entry), entry))
         .filter(|(cover, _, entry)| *cover || !entry.is_hidden())
         .collect();
-    found.sort_by(|(a_cover, a_video, a), (b_cover, b_video, b)| {
+    found.sort_by(|(a_cover, a_rank, a), (b_cover, b_rank, b)| {
         b_cover
             .cmp(a_cover)
-            .then_with(|| a_video.cmp(b_video))
+            .then_with(|| a_rank.cmp(b_rank))
             .then_with(|| a.collation().cmp(b.collation()))
     });
     found
@@ -70,6 +75,27 @@ pub fn pick(listing: impl IntoIterator<Item = io::Result<Entry>>) -> Vec<Entry> 
 /// image Arke decodes.
 pub fn is_video(entry: &Entry) -> bool {
     can_video_thumbnail(entry)
+}
+
+/// Whether a file [`pick`] chose of another kind gets its picture from Windows' thumbnail
+/// providers, made in the thumbnail host as the grid's is: a 3MF model or STL drawing the
+/// registered provider renders, an Office document's own picture, a font's letters. One Windows
+/// makes no picture for is passed over for the folder's next candidate.
+pub fn from_windows(entry: &Entry) -> bool {
+    !can_thumbnail(entry)
+        && !is_video(entry)
+        && (can_handler_thumbnail(entry) || can_office_thumbnail(entry))
+}
+
+/// Order of the kinds in [`pick`]: images, then videos, then files Windows is asked about.
+fn rank(entry: &Entry) -> u8 {
+    if can_thumbnail(entry) {
+        0
+    } else if is_video(entry) {
+        1
+    } else {
+        2
+    }
 }
 
 /// A print's place on the folder icon, in sixteenths of its side: left, top, right, bottom. The
@@ -268,7 +294,8 @@ mod tests {
         icon.rgba[((y * icon.width + x) * 4 + 3) as usize]
     }
 
-    /// Images come in name order, then videos (#1001); nothing else is picked.
+    /// Images come in name order, then videos (#1001), then files Windows is asked about (3MF
+    /// models, STL drawings, Office documents); nothing else is picked.
     #[test]
     fn images_come_in_name_order_then_videos() {
         let picked = pick([
@@ -288,6 +315,31 @@ mod tests {
             file("online.mp4", 10, 0x40_0000),
         ]);
         assert_eq!(names(&picked), ["Beach.MOV", "trip.mkv"]);
+    }
+
+    /// A folder of files Windows makes thumbnails of (3MF models, STL drawings, Office
+    /// documents) shows those pictures after its images and videos; a hidden one stays out.
+    #[test]
+    fn windows_pictures_come_after_images_and_videos() {
+        let picked = pick([
+            file("part.3mf", 10, 0),
+            file("drawing.step", 10, 0),
+            file("photo.jpg", 10, 0),
+            file("clip.mp4", 10, 0),
+            file("plan.docx", 10, 0),
+            file("hidden.stl", 10, 0x2),
+            file("online.3mf", 10, 0x40_0000),
+        ]);
+        assert_eq!(
+            names(&picked),
+            ["photo.jpg", "clip.mp4", "drawing.step", "part.3mf"]
+        );
+        assert!(from_windows(&picked[2]) && from_windows(&picked[3]));
+        assert!(!from_windows(&picked[0]) && !from_windows(&picked[1]));
+        // A folder of Office documents alone shows them too.
+        let picked = pick([file("plan.docx", 10, 0)]);
+        assert_eq!(names(&picked), ["plan.docx"]);
+        assert!(from_windows(&picked[0]));
     }
 
     #[test]
