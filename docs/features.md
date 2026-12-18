@@ -125,7 +125,7 @@ used. Feedback in [issues](https://github.com/Koimsurai/Arke/issues) is welcome.
 - In the icons view a folder shows the pictures it holds on its icon, frames of its videos, or
   what Windows' thumbnail providers make for its files (3MF models, STL drawings, Office
   documents), as File Explorer does; on local disks and on network locations with "Thumbnails on
-  network locations" on.
+  network locations" on (pictures above 16 MB aren't read over the network).
 - Quick Look zooms text, documents and PDF pages (Ctrl+wheel), and Space can go to another preview
   program, such as QuickLook, instead.
 

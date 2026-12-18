@@ -415,6 +415,9 @@ fn read_shortcut_target(
 ///   and a read that was started can't be called back, so the next one waits for it.
 /// - Nothing while Arke copies from or to the place ([`crate::op_queue::transfers_at`]): the copy
 ///   has the line. Looked at again every [`NET_POLL`].
+/// - A folder's pictures on the network go through it too: its loader holds the place's slot
+///   while it lists the folder and reads the pictures, so one folder at a time from a server,
+///   and pictures above [`NET_MAX_SOURCE`] there are skipped for the next candidate.
 /// - Not the files above [`NET_MAX_SOURCE`] (videos and audio files aside, where Windows reads a
 ///   few places of the file, and a host process ends the attempt after a while), and not the
 ///   icons of programs and shortcuts, which are read from each file (shortcuts from what they
@@ -447,13 +450,16 @@ pub(crate) fn skips_network_thumbnail(entry: &Entry) -> bool {
     entry.kind == arke_core::EntryKind::File && over_network_limit(entry.extension(), entry.size)
 }
 
-/// Whether making `key` reads a file (a thumbnail, a frame, a page, a program's own icon), which
-/// is what the network lane carries: not the icons of a type, which no file is read for, nor a
-/// folder's pictures, a phone's, an online-only file's or a photo's EXIF preview, none of which
-/// are made on a network location.
+/// Whether making `key` reads a file (a thumbnail, a frame, a page, a program's own icon, a
+/// folder's pictures), which is what the network lane carries: not the icons of a type, which no
+/// file is read for, nor a phone's picture, an online-only file's or a photo's EXIF preview,
+/// none of which are made on a network location. Local folders' pictures pass the lane anyway
+/// ([`MediaStore::network_place`] is `None` there).
 fn reads_a_file(key: &MediaKey) -> bool {
     match key.kind {
-        MediaKind::Thumbnail | MediaKind::Video | MediaKind::Pdf => true,
+        MediaKind::Thumbnail | MediaKind::Video | MediaKind::Pdf | MediaKind::FolderPictures => {
+            true
+        }
         MediaKind::SystemIcon => key.type_icon_extension().is_none(),
         _ => false,
     }
@@ -509,8 +515,8 @@ const DEVICE_PX: u32 = 384;
 /// its picture is kept under in the thumbnail cache: raised when the layout changes, so a picture
 /// kept on disk by an older version isn't shown. 0 was #324's smaller prints; 1 the bigger ones
 /// that videos may show in (#1001); 2 the pictures of types Windows has a thumbnail provider for
-/// (3MF models and the like).
-const FOLDER_PICTURES_LAYOUT: u64 = 2;
+/// (3MF models and the like); 3 a network folder skips the pictures above [`NET_MAX_SOURCE`].
+const FOLDER_PICTURES_LAYOUT: u64 = 3;
 
 fn icon_is_per_file(ext: &str) -> bool {
     let mut state = PER_FILE_ICONS.lock();
@@ -1000,6 +1006,24 @@ fn is_network_location(
     }
 }
 
+/// Whether the folder `dir` is on a network location, asked in the background where the shell
+/// can be (not of what the UI thread has probed, [`is_network_location`]): on Windows a drive
+/// root the shell finds not to be a local disk (a mapped network drive), or a UNC path, which
+/// needs no probe; elsewhere a share is a mount the shell finds not to be a local disk.
+#[cfg(windows)]
+fn folder_is_on_network(shell: &dyn crate::shell::Shell, dir: &Path) -> bool {
+    match drive_root(dir) {
+        Some(root) => !shell.is_local_disk(&root),
+        None => arke_core::path::is_unc(dir),
+    }
+}
+
+/// See the Windows version.
+#[cfg(not(windows))]
+fn folder_is_on_network(shell: &dyn crate::shell::Shell, dir: &Path) -> bool {
+    !shell.is_local_disk(dir)
+}
+
 /// Physical side a system icon drawn `logical` pixels wide on a display scaled by `scale` is
 /// extracted at: the size it covers on screen, never above [`MAX_ICON_PX`] (the largest frame
 /// Windows keeps) and never below 16. At 150% a 64 px tile icon is asked for at 96 px, not at 64
@@ -1112,8 +1136,11 @@ static URL_ICONS_LOGGED: arke_core::once::Seen = arke_core::once::Seen::new();
 /// for such as 3MF models (#1001; a frame or a provider's picture Windows makes in the thumbnail
 /// host, as for the grid). Those the grid made for the same size are taken from the cache, the
 /// others made and kept for it, reading as the grid does (`picture_thumbnail`, taking turns on a
-/// spinning disk); laid out by [`arke_core::folder_pictures::compose`]. `None` when it holds no
-/// picture. Reads the disk: background thread. Nothing is ever written but the thumbnail cache.
+/// spinning disk); laid out by [`arke_core::folder_pictures::compose`]. On a network location
+/// ([`folder_is_on_network`]) the candidates above [`NET_MAX_SOURCE`] aren't read
+/// ([`skips_network_thumbnail`]): the other candidates [`arke_core::folder_pictures::pick`]
+/// gave stand in their place. `None` when it holds no picture. Reads the disk: background
+/// thread. Nothing is ever written but the thumbnail cache.
 fn folder_pictures(
     fs: &dyn arke_core::Fs,
     shell: &dyn crate::shell::Shell,
@@ -1124,10 +1151,14 @@ fn folder_pictures(
     #[cfg(test)]
     FOLDER_PICTURE_READS.lock().push(dir.to_path_buf());
     let listing = fs.read_dir(dir).ok()?;
+    let network = folder_is_on_network(shell, dir);
     let mut photos = Vec::new();
     for entry in arke_core::folder_pictures::pick(listing) {
         if photos.len() == arke_core::folder_pictures::MAX_PICTURES {
             break;
+        }
+        if network && skips_network_thumbnail(&entry) {
+            continue;
         }
         let path = dir.join(&*entry.name);
         let key = ThumbKey {
@@ -2316,6 +2347,7 @@ impl MediaStore {
             self.videos.in_flight(),
             self.pdfs.in_flight(),
             self.icons.in_flight(),
+            self.folder_pictures.in_flight(),
         ]
         .concat();
         let mut lane = NetLane::default();
@@ -2359,7 +2391,11 @@ impl MediaStore {
             .extension()
             .and_then(|ext| ext.to_str())
             .map_or_else(String::new, str::to_ascii_lowercase);
-        if key.kind == MediaKind::SystemIcon || over_network_limit(&ext, key.size) {
+        // A folder's pictures key names the folder and has no size of a file the lane reads: its
+        // candidates are checked one by one in [`folder_pictures`], over the limit skipped.
+        if key.kind == MediaKind::SystemIcon
+            || (key.kind != MediaKind::FolderPictures && over_network_limit(&ext, key.size))
+        {
             return true;
         }
         if lane.running.contains(key) {
