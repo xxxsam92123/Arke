@@ -409,8 +409,8 @@ fn read_shortcut_target(
 /// shows its pictures without slowing the list, a copy, other folders or another server.
 ///
 /// - One read at a time per server (or mapped drive: its place), and two for all of them, so the
-///   three threads that read pictures always have one left for the local disks, and a server that
-///   doesn't answer holds one of the two, not all.
+///   three threads of each loader that reads pictures or a folder's pictures always have one left
+///   for the local disks, and a server that doesn't answer holds one of the two, not all.
 /// - Only what the views want now: what scrolled away is let go before it starts, as everywhere,
 ///   and a read that was started can't be called back, so the next one waits for it.
 /// - Nothing while Arke copies from or to the place ([`crate::op_queue::transfers_at`]): the copy
@@ -444,8 +444,9 @@ fn over_network_limit(ext: &str, size: u64) -> bool {
         )
 }
 
-/// Whether `entry` gets no thumbnail where thumbnails are read over the network: too big
-/// ([`over_network_limit`]). The photo wall shows its type's icon for it, not an empty tile.
+/// Whether `entry` gets no thumbnail where thumbnails or folder pictures are read over the
+/// network: too big ([`over_network_limit`]). The photo wall shows its type's icon for it, not
+/// an empty tile, and a folder's pictures pass it over for the next candidate.
 pub(crate) fn skips_network_thumbnail(entry: &Entry) -> bool {
     entry.kind == arke_core::EntryKind::File && over_network_limit(entry.extension(), entry.size)
 }
@@ -1135,12 +1136,16 @@ static URL_ICONS_LOGGED: arke_core::once::Seen = arke_core::once::Seen::new();
 /// thumbnails of its first pictures, of its videos, or of files Windows has a thumbnail provider
 /// for such as 3MF models (#1001; a frame or a provider's picture Windows makes in the thumbnail
 /// host, as for the grid). Those the grid made for the same size are taken from the cache, the
-/// others made and kept for it, reading as the grid does (`picture_thumbnail`, taking turns on a
-/// spinning disk); laid out by [`arke_core::folder_pictures::compose`]. On a network location
-/// ([`folder_is_on_network`]) the candidates above [`NET_MAX_SOURCE`] aren't read
-/// ([`skips_network_thumbnail`]): the other candidates [`arke_core::folder_pictures::pick`]
-/// gave stand in their place. `None` when it holds no picture. Reads the disk: background
-/// thread. Nothing is ever written but the thumbnail cache.
+/// others made and kept for it: pictures Arke decodes itself read as the grid does
+/// (`picture_thumbnail`, taking turns on a spinning disk), while video frames and provider
+/// pictures are made in the thumbnail host; laid out by [`arke_core::folder_pictures::compose`].
+/// On a network location ([`folder_is_on_network`]) the candidates above [`NET_MAX_SOURCE`]
+/// aren't read ([`skips_network_thumbnail`]): the other candidates
+/// [`arke_core::folder_pictures::pick`] gave stand in their place. The limit is checked only
+/// among the [`arke_core::folder_pictures::MAX_CANDIDATES`] candidates `pick` returns, so a
+/// folder whose first candidates are all above it doesn't show a smaller picture after them.
+/// `None` when it holds no picture. Reads the disk: background thread. Nothing is ever written
+/// but the thumbnail cache.
 fn folder_pictures(
     fs: &dyn arke_core::Fs,
     shell: &dyn crate::shell::Shell,
@@ -1721,11 +1726,14 @@ impl MediaStore {
             let shell = Arc::clone(&services.shell);
             let turns = Arc::clone(&turns);
             let tx = tx.clone();
-            // Two at a time, and only the folders on screen and a page around them: the queue
-            // forgets the rest when a view scrolls on, so a folder of thousands of subfolders is
-            // never read all at once. One that holds no picture is remembered (until it changes)
-            // and keeps the plain folder icon, which is what it shows until then.
-            Loader::new("folder-pictures", 2, move |key: &MediaKey| {
+            // Three at a time, as the thumbnail loader is: the network lane lets two reads run
+            // at once, so a third thread keeps loading local folders' pictures while two servers
+            // don't answer. Only the folders on screen and a page around them are wanted: the
+            // queue forgets the rest when a view scrolls on, so a folder of thousands of
+            // subfolders is never read all at once. One that holds no picture is remembered
+            // (until it changes) and keeps the plain folder icon, which is what it shows until
+            // then.
+            Loader::new("folder-pictures", 3, move |key: &MediaKey| {
                 let thumb = thumb_cache().load(&key.thumb_key(), || {
                     folder_pictures(fs.as_ref(), shell.as_ref(), &turns, &key.path, key.px)
                 });

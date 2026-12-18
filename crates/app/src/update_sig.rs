@@ -14,8 +14,9 @@
 use minisign_verify::{PublicKey, Signature};
 
 /// Update keys (minisign public keys): this fork's own key signing the releases published on
-/// xxxsam92123/Arke (`release.toml`). While a key is being replaced, the old and the new one are
-/// both here for a few releases.
+/// xxxsam92123/Arke (`release.toml`). It replaces Arke's upstream key, so upstream releases'
+/// signatures are never accepted; the array holds more than one key only while this fork rotates
+/// its own.
 const KEYS: [&str; 1] = ["RWTWQtEfac3cKHdmqgJTY+S16wl7BM+EaYGqDX0seA29zwtFlwMObsU6"];
 
 /// Why a download wasn't accepted.
