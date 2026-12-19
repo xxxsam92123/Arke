@@ -417,9 +417,13 @@ fn read_shortcut_target(
 ///   has the line. Looked at again every [`NET_POLL`].
 /// - A folder's pictures on the network go through it too: its loader holds the place's slot
 ///   while it lists the folder and reads the pictures, so one folder at a time from a server,
-///   and pictures above [`NET_MAX_SOURCE`] there are skipped for the next candidate.
+///   and pictures above [`NET_MAX_SOURCE`] (3MF models above [`NET_MAX_3MF_SOURCE`]) there are
+///   skipped for the next candidate.
 /// - Not the files above [`NET_MAX_SOURCE`] (videos and audio files aside, where Windows reads a
-///   few places of the file, and a host process ends the attempt after a while), and not the
+///   few places of the file, and a host process ends the attempt after a while, and 3MF models
+///   aside: Windows' thumbnail provider makes their picture from the package index and the
+///   embedded thumbnail part alone, never the mesh, so they are asked up to
+///   [`NET_MAX_3MF_SOURCE`], the same cap as other files Windows is asked about), and not the
 ///   icons of programs and shortcuts, which are read from each file (shortcuts from what they
 ///   point at too): they keep the type's icon, as with thumbnails off.
 const NET_PER_PLACE: usize = 1;
@@ -427,7 +431,13 @@ const NET_PER_PLACE: usize = 1;
 const NET_TOTAL: usize = 2;
 /// The biggest picture or document thumbnailed from a network location: reading it whole is the
 /// cost (a thumbnail of a JPEG without a preview in its EXIF block, a PNG, a document, all of it).
+/// A 3MF model has its own limit ([`NET_MAX_3MF_SOURCE`]).
 pub(crate) const NET_MAX_SOURCE: u64 = 16 << 20;
+/// The biggest 3MF model asked of Windows from a network location: its thumbnail provider reads
+/// only the package index and the thumbnail part embedded in it, never the mesh, so the file's
+/// size isn't the cost. The same cap as the other files Windows is asked about
+/// ([`arke_core::filetype::MAX_OVERSIZED_SOURCE`]).
+const NET_MAX_3MF_SOURCE: u64 = arke_core::filetype::MAX_OVERSIZED_SOURCE;
 /// How long after a read over the network ends the next is looked for: the loader marks the file
 /// done a moment after it sends it.
 const NET_SOON: Duration = Duration::from_millis(15);
@@ -435,13 +445,22 @@ const NET_SOON: Duration = Duration::from_millis(15);
 const NET_POLL: Duration = Duration::from_millis(500);
 
 /// Whether a file `size` bytes long with the extension `ext` is too big to be thumbnailed over the
-/// network ([`NET_MAX_SOURCE`]).
+/// network: above [`NET_MAX_SOURCE`], except 3MF models, which are asked of Windows up to
+/// [`NET_MAX_3MF_SOURCE`], and videos and audio files, whose few places Windows reads are asked
+/// at any size.
 fn over_network_limit(ext: &str, size: u64) -> bool {
-    size > NET_MAX_SOURCE
-        && !matches!(
-            arke_core::filetype::kind_for_extension(ext),
-            FileKind::Video | FileKind::Audio
-        )
+    if matches!(
+        arke_core::filetype::kind_for_extension(ext),
+        FileKind::Video | FileKind::Audio
+    ) {
+        return false;
+    }
+    let limit = if ext == "3mf" {
+        NET_MAX_3MF_SOURCE
+    } else {
+        NET_MAX_SOURCE
+    };
+    size > limit
 }
 
 /// Whether `entry` gets no thumbnail where thumbnails or folder pictures are read over the
@@ -516,8 +535,9 @@ const DEVICE_PX: u32 = 384;
 /// its picture is kept under in the thumbnail cache: raised when the layout changes, so a picture
 /// kept on disk by an older version isn't shown. 0 was #324's smaller prints; 1 the bigger ones
 /// that videos may show in (#1001); 2 the pictures of types Windows has a thumbnail provider for
-/// (3MF models and the like); 3 a network folder skips the pictures above [`NET_MAX_SOURCE`].
-const FOLDER_PICTURES_LAYOUT: u64 = 3;
+/// (3MF models and the like); 3 a network folder skips the pictures above [`NET_MAX_SOURCE`];
+/// 4 a network folder asks Windows for 3MF models above that too ([`NET_MAX_3MF_SOURCE`]).
+const FOLDER_PICTURES_LAYOUT: u64 = 4;
 
 fn icon_is_per_file(ext: &str) -> bool {
     let mut state = PER_FILE_ICONS.lock();
@@ -1140,10 +1160,11 @@ static URL_ICONS_LOGGED: arke_core::once::Seen = arke_core::once::Seen::new();
 /// (`picture_thumbnail`, taking turns on a spinning disk), while video frames and provider
 /// pictures are made in the thumbnail host; laid out by [`arke_core::folder_pictures::compose`].
 /// On a network location ([`folder_is_on_network`]) the candidates above [`NET_MAX_SOURCE`]
-/// aren't read ([`skips_network_thumbnail`]): the other candidates
-/// [`arke_core::folder_pictures::pick`] gave stand in their place. The limit is checked only
-/// among the [`arke_core::folder_pictures::MAX_CANDIDATES`] candidates `pick` returns, so a
-/// folder whose first candidates are all above it doesn't show a smaller picture after them.
+/// (3MF models above [`NET_MAX_3MF_SOURCE`]) aren't read ([`skips_network_thumbnail`]): the other
+/// candidates [`arke_core::folder_pictures::pick`] gave stand in their place. The limit is
+/// checked only among the [`arke_core::folder_pictures::MAX_CANDIDATES`] candidates `pick`
+/// returns, so a folder whose first candidates are all above it doesn't show a smaller picture
+/// after them.
 /// `None` when it holds no picture. Reads the disk: background thread. Nothing is ever written
 /// but the thumbnail cache.
 fn folder_pictures(
@@ -3086,5 +3107,31 @@ mod shell_fallback_tests {
     fn an_archive_waits_for_a_registered_provider() {
         // No lookup has answered yet in a test, so no provider is known.
         assert_eq!(route("comic.zip", 1000, 0, true), None);
+    }
+}
+
+/// The network limit: pictures and documents above [`NET_MAX_SOURCE`] aren't read from a share,
+/// while 3MF models are asked of Windows up to [`NET_MAX_3MF_SOURCE`] (its provider reads only the
+/// embedded thumbnail) and videos and audio files at any size.
+#[cfg(test)]
+mod network_limit_tests {
+    use super::{NET_MAX_3MF_SOURCE, NET_MAX_SOURCE, over_network_limit};
+    use arke_core::filetype::MAX_OVERSIZED_SOURCE;
+
+    #[test]
+    fn only_3mf_models_and_media_pass_the_network_limit() {
+        for ext in ["png", "jpg", "docx", "xlsx", "stl", "pdf"] {
+            assert!(over_network_limit(ext, NET_MAX_SOURCE + 1), "{ext}");
+            assert!(over_network_limit(ext, 900 << 20), "{ext}");
+            assert!(!over_network_limit(ext, NET_MAX_SOURCE), "{ext}");
+        }
+        assert_eq!(NET_MAX_3MF_SOURCE, MAX_OVERSIZED_SOURCE);
+        assert!(!over_network_limit("3mf", NET_MAX_SOURCE + 1));
+        assert!(!over_network_limit("3mf", 20 << 20));
+        assert!(!over_network_limit("3mf", MAX_OVERSIZED_SOURCE));
+        assert!(over_network_limit("3mf", MAX_OVERSIZED_SOURCE + 1));
+        assert!(!over_network_limit("mp4", 900 << 20));
+        assert!(!over_network_limit("mkv", 900 << 20));
+        assert!(!over_network_limit("mp3", 900 << 20));
     }
 }

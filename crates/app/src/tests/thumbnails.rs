@@ -1644,7 +1644,8 @@ fn draw_windows(cx: &mut VisualTestContext, windows: &[gpui::AnyWindowHandle], c
 
 /// On a network location a folder's pictures skip the candidates above the network limit: a
 /// picture isn't read, nor handed to Windows for a provider's picture; the small ones show
-/// (#1606).
+/// (#1606). A 3MF model is asked of Windows even above the limit, since its provider reads only
+/// the embedded thumbnail, so the loop stops at it before the small model.
 #[gpui::test]
 #[cfg_attr(not(windows), ignore = "UNC paths")]
 fn big_pictures_are_not_read_in_a_network_folder(cx: &mut TestAppContext) {
@@ -1683,8 +1684,47 @@ fn big_pictures_are_not_read_in_a_network_folder(cx: &mut TestAppContext) {
     );
     assert_eq!(
         shell.video_thumbs.lock().as_slice(),
-        [orders.join("small.3mf")],
-        "the big model is never asked of Windows"
+        [orders.join("big.3mf")],
+        "the big 3MF model is asked of Windows, the small one isn't reached"
+    );
+}
+
+/// A 3MF model above the network limit is asked of Windows for a folder's pictures on a share,
+/// while a document of the same size isn't: only the model's provider reads the embedded
+/// thumbnail and not the whole file.
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "UNC paths")]
+fn big_3mf_is_asked_of_windows_in_a_network_folder_but_a_big_document_is_not(
+    cx: &mut TestAppContext,
+) {
+    let dir = r"\\nas-folders-f\share";
+    let orders = Path::new(dir).join("Orders");
+    let fs = FakeFs::new();
+    fs.insert_dir(dir, vec![picture_folder("Orders", 1)]);
+    fs.insert_dir(
+        &orders,
+        vec![file("big.docx", 20 << 20), file("big.3mf", 20 << 20)],
+    );
+    let shell = Arc::new(FakeShell::default());
+    let (view, cx) = setup(cx, Arc::clone(&fs), Arc::clone(&shell), dir);
+    wait_until(cx, &view, "load", loaded(dir));
+    network_thumbnails_on(cx);
+    cx.simulate_keystrokes("ctrl-shift-2");
+    let folder = (orders.clone(), MediaKind::FolderPictures);
+    draw_until(cx, "the folder's pictures", |cx| {
+        view.update(cx, |v, cx| v.media.read(cx).loaded())
+            .contains(&folder)
+    });
+    draw_frames(cx, 10);
+    assert!(
+        fs.read_paths().is_empty(),
+        "no file read for a provider's picture: {:?}",
+        fs.read_paths()
+    );
+    assert_eq!(
+        shell.video_thumbs.lock().as_slice(),
+        [orders.join("big.3mf")],
+        "the 3MF model is asked of Windows, the document is skipped"
     );
 }
 
