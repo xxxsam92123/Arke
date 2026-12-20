@@ -38,8 +38,9 @@ fn a_disk_plugged_in_later_gets_thumbnails(cx: &mut TestAppContext) {
 }
 
 /// Types the theme has no icon for (a CAD drawing) get Windows' icon for the type, asked once
-/// per extension and also on a network share, where file icons and thumbnails aren't loaded.
-/// Types no program registered keep the theme icon; known ones never ask.
+/// per extension and also on a network share; types no program registered keep the theme icon;
+/// known ones never ask. With thumbnails on network locations on, a program's own icon is read
+/// from a share like a file's thumbnail.
 #[gpui::test]
 #[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn unknown_types_get_the_registered_icon(cx: &mut TestAppContext) {
@@ -79,11 +80,21 @@ fn unknown_types_get_the_registered_icon(cx: &mut TestAppContext) {
         "asked at the drawn size, not the largest: {sizes:?}"
     );
 
-    // A network share: the type icon is already there; no file icon is loaded.
+    // A network share: the type icons are already there, so they aren't asked again; a program's
+    // own icon is read from the share, through the network lane.
     view.update(cx, |v, cx| {
         v.navigate(PathBuf::from(r"\\nas\share\cad"), NavKind::New, cx);
     });
     wait_until(cx, &view, "share", loaded(r"\\nas\share\cad"));
+    let local_app = PathBuf::from(r"C:\cad\app.exe");
+    let share_app = PathBuf::from(r"\\nas\share\cad\app.exe");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !loaded_media(&view, cx).contains(&(share_app.clone(), MediaKind::SystemIcon)) {
+        assert!(Instant::now() < deadline, "{:?}", loaded_media(&view, cx));
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(5));
+    }
     let icons = view.update(cx, |v, cx| {
         let len = v.view().map_or(0, |e| e.len());
         let entries: Vec<_> = (0..len)
@@ -103,12 +114,13 @@ fn unknown_types_get_the_registered_icon(cx: &mut TestAppContext) {
         .filter(|(_, icon)| icon.is_some())
         .map(|(n, _)| n.as_str())
         .collect();
-    assert_eq!(with_icon, ["floor.dwg", "roof.DWG"]);
+    // The program shows its own icon from the share; the CAD types get their registered icon.
+    assert_eq!(with_icon, ["app.exe", "floor.dwg", "roof.DWG"]);
     assert_eq!(shell.type_icons.lock().len(), 2, "not asked again");
     assert_eq!(
         shell.icons.lock().as_slice(),
-        [PathBuf::from(r"C:\cad\app.exe")],
-        "no file icon on the share"
+        [local_app, share_app],
+        "the program's icon is read from the share too"
     );
 }
 
@@ -1248,20 +1260,27 @@ fn internet_shortcuts_show_the_icon_they_name(cx: &mut TestAppContext) {
 }
 
 /// With "Thumbnails on network locations" off, network locations get no thumbnails and no system
-/// icons (local disks only); on, they get thumbnails, and no icon is read from a program.
+/// icons (local disks only); on, they get thumbnails and programs' own icons, while a shortcut's
+/// icon is still not read from a share.
 #[gpui::test]
 #[cfg_attr(not(windows), ignore = "UNC paths")]
-fn network_folders_get_no_thumbnails_or_system_icons(cx: &mut TestAppContext) {
+fn network_folders_get_no_media_until_thumbnails_are_on(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
+    let dir = r"\\server\share";
+    let app = Path::new(dir).join("app.exe");
     fs.insert_dir(
-        r"\\server\share",
-        vec![file("a.png", 100), file("app.exe", 100)],
+        dir,
+        vec![
+            file("a.png", 100),
+            file("app.exe", 100),
+            file("link.lnk", 100),
+        ],
     );
     fs.set_content(r"\\server\share\a.png", png_bytes(10, 10));
     let shell = Arc::new(FakeShell::default());
-    let (view, cx) = setup(cx, fs, Arc::clone(&shell), r"\\server\share");
-    wait_until(cx, &view, "load", loaded(r"\\server\share"));
-    set_network_thumbnails(cx, false);
+    set_network_thumbnails_before(cx, false);
+    let (view, cx) = setup(cx, Arc::clone(&fs), Arc::clone(&shell), dir);
+    wait_until(cx, &view, "load", loaded(dir));
     cx.simulate_keystrokes("ctrl-shift-2");
     for _ in 0..20 {
         cx.update(|window, _| window.refresh());
@@ -1271,18 +1290,29 @@ fn network_folders_get_no_thumbnails_or_system_icons(cx: &mut TestAppContext) {
     assert!(loaded_media(&view, cx).is_empty());
     assert!(shell.icons.lock().is_empty());
 
-    // With "thumbnails on network locations" enabled: images are read. A program's icon is not:
-    // it is read from each file, so it keeps the type's, as with the setting off (#1606).
+    // With "thumbnails on network locations" enabled: images are read, and so is a program's
+    // own icon, through the network lane (Windows reads only the icon embedded in the file). A
+    // shortcut's icon is not: it keeps the type's icon, as with the setting off (#1606).
     network_thumbnails_on(cx);
-    draw_with_clock(cx, "a thumbnail after enabling the setting", |cx| {
+    draw_with_clock(cx, "a thumbnail and the program's icon", |cx| {
         thumbnails_made(&view, cx) == 1
+            && loaded_media(&view, cx).contains(&(app.clone(), MediaKind::SystemIcon))
     });
     draw_frames(cx, 30);
-    assert!(
-        shell.icons.lock().is_empty(),
-        "no icon read from the share: {:?}",
-        shell.icons.lock()
+    assert_eq!(
+        shell.icons.lock().as_slice(),
+        [app],
+        "the program's icon is read from the share, the shortcut's isn't"
     );
+}
+
+/// Sets "Thumbnails on network locations" before the first frame draws, so a network pane's
+/// first view asks for nothing it shouldn't.
+fn set_network_thumbnails_before(cx: &mut TestAppContext, on: bool) {
+    cx.update(|cx| {
+        crate::settings::SettingsStore::global(cx)
+            .update(cx, |s, cx| s.update(|st| st.network_thumbnails = on, cx));
+    });
 }
 
 /// Sets "Thumbnails on network locations" (the tests below ask for it explicitly: they are about
@@ -1401,6 +1431,122 @@ fn big_files_are_not_read_over_the_network(cx: &mut TestAppContext) {
         shell.video_thumbs.lock().as_slice(),
         [Path::new(dir).join("long.mp4")]
     );
+}
+
+/// A program's icon on a network location is read through the network lane, like a picture:
+/// while the server's one slot is held by a picture that doesn't answer, the program's icon
+/// waits; both come once the picture's read ends (#1606).
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "UNC paths")]
+fn program_icons_on_a_share_go_through_the_network_lane(cx: &mut TestAppContext) {
+    let dir = r"\\nas-program-lane\share";
+    let bytes = png_bytes(40, 30);
+    let app = Path::new(dir).join("app.exe");
+    let fs = FakeFs::new();
+    fs.insert_dir(
+        dir,
+        vec![file("a.png", bytes.len() as u64), file("app.exe", 100)],
+    );
+    let picture = Path::new(dir).join("a.png");
+    fs.set_content(&picture, bytes);
+    // The server doesn't answer the picture's read.
+    fs.hang(&picture);
+    let shell = Arc::new(FakeShell::default());
+    set_network_thumbnails_before(cx, false);
+    let (view, cx) = setup(cx, Arc::clone(&fs), Arc::clone(&shell), dir);
+    wait_until(cx, &view, "load", loaded(dir));
+    cx.simulate_keystrokes("ctrl-shift-2");
+    draw_frames(cx, 5);
+    network_thumbnails_on(cx);
+    draw_with_clock(cx, "the picture's read under way", |_| {
+        fs.read_paths().contains(&picture)
+    });
+    for _ in 0..40 {
+        cx.executor().advance_clock(Duration::from_millis(50));
+        draw_frames(cx, 1);
+    }
+    assert!(
+        shell.icons.lock().is_empty(),
+        "a program's icon read while the server's lane is busy: {:?}",
+        shell.icons.lock()
+    );
+    fs.release_all();
+    draw_with_clock(cx, "the picture and the program's icon", |cx| {
+        thumbnails_made(&view, cx) == 1
+            && loaded_media(&view, cx).contains(&(app.clone(), MediaKind::SystemIcon))
+    });
+    assert_eq!(
+        shell.icons.lock().as_slice(),
+        [app],
+        "the program's icon is read once the lane frees up"
+    );
+}
+
+/// On a network location a program above 1 GB isn't asked of Windows for its icon and keeps the
+/// type's icon; one up to 1 GB is asked, since Windows reads only the embedded icon resource.
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "UNC paths")]
+fn big_programs_are_not_asked_for_their_icon_on_a_share(cx: &mut TestAppContext) {
+    let dir = r"\\nas-program-big\share";
+    let fs = FakeFs::new();
+    let small = Path::new(dir).join("small.exe");
+    let huge_size = arke_core::filetype::MAX_OVERSIZED_SOURCE + 1;
+    fs.insert_dir(
+        dir,
+        vec![file("small.exe", 100), file("huge.exe", huge_size)],
+    );
+    let shell = Arc::new(FakeShell::default());
+    set_network_thumbnails_before(cx, false);
+    let (view, cx) = setup(cx, Arc::clone(&fs), Arc::clone(&shell), dir);
+    wait_until(cx, &view, "load", loaded(dir));
+    cx.simulate_keystrokes("ctrl-shift-2");
+    draw_frames(cx, 5);
+    network_thumbnails_on(cx);
+    draw_with_clock(cx, "the small program's icon", |cx| {
+        loaded_media(&view, cx).contains(&(small.clone(), MediaKind::SystemIcon))
+    });
+    draw_frames(cx, 30);
+    assert_eq!(
+        shell.icons.lock().as_slice(),
+        [small],
+        "only the program up to 1 GB is asked"
+    );
+}
+
+/// A copy from or to a server has the line: a program's icon isn't read while Arke copies
+/// there; it is read once the copy is done.
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "UNC paths")]
+fn program_icons_over_the_network_wait_for_a_copy_there(cx: &mut TestAppContext) {
+    let dir = r"\\nas-program-copy\share";
+    let fs = FakeFs::new();
+    let app = Path::new(dir).join("app.exe");
+    fs.insert_dir(dir, vec![file("app.exe", 100)]);
+    let shell = Arc::new(FakeShell::default());
+    set_network_thumbnails_before(cx, false);
+    let (view, cx) = setup(cx, Arc::clone(&fs), Arc::clone(&shell), dir);
+    wait_until(cx, &view, "load", loaded(dir));
+    // A copy of a file from the server is running.
+    let progress = crate::shell::OpProgress::default();
+    let claim =
+        crate::op_queue::Claim::new(Vec::new(), [app.as_path()], crate::op_queue::Load::Heavy);
+    let copy = crate::op_queue::enter(claim, false, &progress, || false).expect("starts at once");
+    network_thumbnails_on(cx);
+    cx.simulate_keystrokes("ctrl-shift-2");
+    for _ in 0..40 {
+        cx.executor().advance_clock(Duration::from_millis(50));
+        draw_frames(cx, 1);
+    }
+    assert!(
+        shell.icons.lock().is_empty(),
+        "a program's icon read while a copy runs: {:?}",
+        shell.icons.lock()
+    );
+    drop(copy);
+    draw_with_clock(cx, "the program's icon after the copy", |cx| {
+        loaded_media(&view, cx).contains(&(app.clone(), MediaKind::SystemIcon))
+    });
+    assert_eq!(shell.icons.lock().as_slice(), [app]);
 }
 
 /// Nothing is read from a server while Arke copies from or to it: the copy has the line. The
@@ -1600,6 +1746,114 @@ fn two_silent_servers_dont_hold_up_local_folder_pictures(cx: &mut TestAppContext
         a_cx.executor().advance_clock(Duration::from_millis(50));
         draw_windows(&mut a_cx, &windows, 1);
     }
+}
+
+/// Two servers that don't answer for a program's icon can't hold up a local program's icon: the
+/// system-icon loader has three threads, one more than the network lane lets run at once (#1606),
+/// so two hung reads leave a third one for the local disks.
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "UNC paths")]
+fn two_silent_servers_dont_hold_up_local_program_icons(cx: &mut TestAppContext) {
+    let a_dir = r"\\nas-icons-d\share";
+    let b_dir = r"\\nas-icons-e\share";
+    let local_dir = r"C:\icons-local";
+    let fs = FakeFs::new();
+    for (dir, name) in [(a_dir, "a.exe"), (b_dir, "b.exe"), (local_dir, "local.exe")] {
+        fs.insert_dir(dir, vec![file(name, 100)]);
+    }
+    let a_exe = Path::new(a_dir).join("a.exe");
+    let b_exe = Path::new(b_dir).join("b.exe");
+    let local_exe = Path::new(local_dir).join("local.exe");
+    let shell = Arc::new(FakeShell::default());
+    let release = hold_icons(&shell);
+    arke_core::fs::mark_ui_thread();
+    rust_i18n::set_locale("en");
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        crate::text_input::bind_keys(cx);
+        crate::explorer::bind_keys(cx);
+        crate::workspace::bind_keys(cx);
+        crate::palette::bind_keys(cx);
+    });
+    let (a_view, a_window) = open_pane(cx, Arc::clone(&fs), Arc::clone(&shell), a_dir);
+    let (b_view, b_window) = open_pane(cx, Arc::clone(&fs), Arc::clone(&shell), b_dir);
+    let (local_view, local_window) = open_pane(cx, fs, Arc::clone(&shell), local_dir);
+    let mut a_cx = VisualTestContext::from_window(a_window.into(), &*cx);
+    let mut b_cx = VisualTestContext::from_window(b_window.into(), &*cx);
+    let mut local_cx = VisualTestContext::from_window(local_window.into(), &*cx);
+    wait_until(&mut a_cx, &a_view, "server A loads", loaded(a_dir));
+    wait_until(&mut b_cx, &b_view, "server B loads", loaded(b_dir));
+    wait_until(&mut local_cx, &local_view, "local loads", loaded(local_dir));
+    network_thumbnails_on(&mut a_cx);
+    a_cx.simulate_keystrokes("ctrl-shift-2");
+    b_cx.simulate_keystrokes("ctrl-shift-2");
+    let windows = [a_window.into(), b_window.into(), local_window.into()];
+    let a_key = (a_exe.clone(), MediaKind::SystemIcon);
+    let b_key = (b_exe.clone(), MediaKind::SystemIcon);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let asked = {
+            let icons = shell.icons.lock();
+            icons.contains(&a_exe) && icons.contains(&b_exe)
+        };
+        if asked {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "both servers' icons are asked: {:?}",
+            shell.icons.lock()
+        );
+        a_cx.executor().advance_clock(Duration::from_millis(50));
+        draw_windows(&mut a_cx, &windows, 1);
+    }
+    assert!(
+        !a_view
+            .update(&mut a_cx, |v, cx| v.media.read(cx).loaded())
+            .contains(&a_key)
+            && !b_view
+                .update(&mut b_cx, |v, cx| v.media.read(cx).loaded())
+                .contains(&b_key),
+        "the hung servers' icons are not loaded yet"
+    );
+    // The local program's icon loads while both servers still hang.
+    local_cx.simulate_keystrokes("ctrl-shift-2");
+    let local_key = (local_exe, MediaKind::SystemIcon);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let loaded = local_view.update(&mut local_cx, |v, cx| v.media.read(cx).loaded());
+        if loaded.contains(&local_key) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "local program's icon while two servers hang: {loaded:?}"
+        );
+        a_cx.executor().advance_clock(Duration::from_millis(50));
+        draw_windows(&mut a_cx, &windows, 1);
+    }
+    drop(release);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let a_loaded = a_view.update(&mut a_cx, |v, cx| v.media.read(cx).loaded());
+        let b_loaded = b_view.update(&mut b_cx, |v, cx| v.media.read(cx).loaded());
+        if a_loaded.contains(&a_key) && b_loaded.contains(&b_key) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the servers' icons once they answer: {a_loaded:?} {b_loaded:?}"
+        );
+        a_cx.executor().advance_clock(Duration::from_millis(50));
+        draw_windows(&mut a_cx, &windows, 1);
+    }
+}
+
+/// Makes asking for an icon outside `C:` wait until what is returned is dropped.
+fn hold_icons(shell: &FakeShell) -> flume::Sender<()> {
+    let (release, gate) = flume::bounded(1);
+    *shell.icon_gate.lock() = Some(gate);
+    release
 }
 
 /// Opens one more window with an explorer pane on `start`, as [`setup`] does for the first.

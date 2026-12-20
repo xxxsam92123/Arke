@@ -188,8 +188,10 @@ used. Feedback in [issues](https://github.com/Koimsurai/Arke/issues) is welcome.
   or to that server, and not pictures above 16 MB (videos of any size and 3MF models up to 1 GB
   are asked of Windows, which for a model reads only the embedded thumbnail). Folder icons show
   their pictures through the same lane: one folder at a time from a server, and candidates above
-  16 MB aren't read, 3MF models up to 1 GB aside. Program and shortcut icons are not read from a
-  share.
+  16 MB aren't read, 3MF models up to 1 GB aside. Program icons (.exe) show the program's own icon
+  through the same lane: Windows reads only the icon embedded in the file, never the program, so
+  programs up to 1 GB are asked and larger ones keep the type's icon; shortcut icons are not read
+  from a share.
 - Files on a server or a phone can be dragged to other programs. Those that read the contents (File
   Explorer, browsers, VS Code) get them straight from there; for the others Arke downloads the files
   (up to 4 GB) as you let go, with progress and Cancel.
