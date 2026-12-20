@@ -405,12 +405,14 @@ fn read_shortcut_target(
         })
 }
 
-/// The network lane (#1606): what is read over the line for thumbnails goes through it, so a share
-/// shows its pictures without slowing the list, a copy, other folders or another server.
+/// The network lane (#1606): what is read over the line for thumbnails, folder pictures and
+/// program icons goes through it, so a share shows its pictures without slowing the list, a copy,
+/// other folders or another server.
 ///
-/// - One read at a time per server (or mapped drive: its place), and two for all of them, so the
-///   three threads of each loader that reads pictures or a folder's pictures always have one left
-///   for the local disks, and a server that doesn't answer holds one of the two, not all.
+/// - One read at a time per server (or mapped drive: its place), and two for all of them: a
+///   server that doesn't answer holds one of the two, not all, and the loaders that read them
+///   over the line (thumbnails, folder pictures, system icons) have three threads each, so one is
+///   always left for the local disks.
 /// - Only what the views want now: what scrolled away is let go before it starts, as everywhere,
 ///   and a read that was started can't be called back, so the next one waits for it.
 /// - Nothing while Arke copies from or to the place ([`crate::op_queue::transfers_at`]): the copy
@@ -420,24 +422,32 @@ fn read_shortcut_target(
 ///   and pictures above [`NET_MAX_SOURCE`] (3MF models above [`NET_MAX_3MF_SOURCE`]) there are
 ///   skipped for the next candidate.
 /// - Not the files above [`NET_MAX_SOURCE`] (videos and audio files aside, where Windows reads a
-///   few places of the file, and a host process ends the attempt after a while, and 3MF models
-///   aside: Windows' thumbnail provider makes their picture from the package index and the
-///   embedded thumbnail part alone, never the mesh, so they are asked up to
-///   [`NET_MAX_3MF_SOURCE`], the same cap as other files Windows is asked about), and not the
-///   icons of programs and shortcuts, which are read from each file (shortcuts from what they
-///   point at too): they keep the type's icon, as with thumbnails off.
+///   few places of the file, and a host process ends the attempt after a while; 3MF models aside:
+///   Windows' thumbnail provider makes their picture from the package index and the embedded
+///   thumbnail part alone, never the mesh, so they are asked up to [`NET_MAX_3MF_SOURCE`], the
+///   same cap as other files Windows is asked about; and programs aside: for their icon Windows
+///   reads only the icon resource embedded in the .exe, never the program itself, so they are
+///   asked up to [`NET_MAX_PROGRAM_SOURCE`]), and not the icons of shortcuts and icon files,
+///   which are read from the file itself (a shortcut from what it points at too): they keep the
+///   type's icon, as with thumbnails off.
 const NET_PER_PLACE: usize = 1;
 /// See [`NET_PER_PLACE`].
 const NET_TOTAL: usize = 2;
 /// The biggest picture or document thumbnailed from a network location: reading it whole is the
 /// cost (a thumbnail of a JPEG without a preview in its EXIF block, a PNG, a document, all of it).
-/// A 3MF model has its own limit ([`NET_MAX_3MF_SOURCE`]).
+/// A 3MF model and a program have their own limits ([`NET_MAX_3MF_SOURCE`],
+/// [`NET_MAX_PROGRAM_SOURCE`]).
 pub(crate) const NET_MAX_SOURCE: u64 = 16 << 20;
 /// The biggest 3MF model asked of Windows from a network location: its thumbnail provider reads
 /// only the package index and the thumbnail part embedded in it, never the mesh, so the file's
 /// size isn't the cost. The same cap as the other files Windows is asked about
 /// ([`arke_core::filetype::MAX_OVERSIZED_SOURCE`]).
 const NET_MAX_3MF_SOURCE: u64 = arke_core::filetype::MAX_OVERSIZED_SOURCE;
+/// The biggest program (.exe) asked of Windows for its own icon from a network location: Windows
+/// reads only the icon resource embedded in the program, not the program itself, so the file's
+/// size isn't the cost (measured 10-70 ms on a share, a 391 MB installer included). Only
+/// programs: shortcut icons are not read from a share ([`MediaStore::net_holds`]).
+const NET_MAX_PROGRAM_SOURCE: u64 = arke_core::filetype::MAX_OVERSIZED_SOURCE;
 /// How long after a read over the network ends the next is looked for: the loader marks the file
 /// done a moment after it sends it.
 const NET_SOON: Duration = Duration::from_millis(15);
@@ -446,8 +456,9 @@ const NET_POLL: Duration = Duration::from_millis(500);
 
 /// Whether a file `size` bytes long with the extension `ext` is too big to be thumbnailed over the
 /// network: above [`NET_MAX_SOURCE`], except 3MF models, which are asked of Windows up to
-/// [`NET_MAX_3MF_SOURCE`], and videos and audio files, whose few places Windows reads are asked
-/// at any size.
+/// [`NET_MAX_3MF_SOURCE`]; programs (`.exe`), for whose icon Windows reads only the embedded icon
+/// resource, up to [`NET_MAX_PROGRAM_SOURCE`]; and videos and audio files, whose few places
+/// Windows reads are asked at any size.
 fn over_network_limit(ext: &str, size: u64) -> bool {
     if matches!(
         arke_core::filetype::kind_for_extension(ext),
@@ -455,17 +466,19 @@ fn over_network_limit(ext: &str, size: u64) -> bool {
     ) {
         return false;
     }
-    let limit = if ext == "3mf" {
-        NET_MAX_3MF_SOURCE
-    } else {
-        NET_MAX_SOURCE
+    let limit = match ext {
+        "3mf" => NET_MAX_3MF_SOURCE,
+        "exe" => NET_MAX_PROGRAM_SOURCE,
+        _ => NET_MAX_SOURCE,
     };
     size > limit
 }
 
 /// Whether `entry` gets no thumbnail where thumbnails or folder pictures are read over the
 /// network: too big ([`over_network_limit`]). The photo wall shows its type's icon for it, not
-/// an empty tile, and a folder's pictures pass it over for the next candidate.
+/// an empty tile, and a folder's pictures pass it over for the next candidate. Programs (`.exe`)
+/// have no thumbnail: the higher limit for their icons ([`NET_MAX_PROGRAM_SOURCE`]) isn't used
+/// here.
 pub(crate) fn skips_network_thumbnail(entry: &Entry) -> bool {
     entry.kind == arke_core::EntryKind::File && over_network_limit(entry.extension(), entry.size)
 }
@@ -473,8 +486,10 @@ pub(crate) fn skips_network_thumbnail(entry: &Entry) -> bool {
 /// Whether making `key` reads a file (a thumbnail, a frame, a page, a program's own icon, a
 /// folder's pictures), which is what the network lane carries: not the icons of a type, which no
 /// file is read for, nor a phone's picture, an online-only file's or a photo's EXIF preview,
-/// none of which are made on a network location. Local folders' pictures pass the lane anyway
-/// ([`MediaStore::network_place`] is `None` there).
+/// none of which are made on a network location. A program's icon is read from the icon resource
+/// embedded in the `.exe`, not the program itself, so it goes through the lane like a thumbnail;
+/// a shortcut's icon is held back from a share altogether ([`MediaStore::net_holds`]). Local
+/// folders' pictures pass the lane anyway ([`MediaStore::network_place`] is `None` there).
 fn reads_a_file(key: &MediaKey) -> bool {
     match key.kind {
         MediaKind::Thumbnail | MediaKind::Video | MediaKind::Pdf | MediaKind::FolderPictures => {
@@ -1646,7 +1661,9 @@ impl MediaStore {
             let fs = Arc::clone(&services.fs);
             let tx = tx.clone();
             let app_icons = AppIcons::default();
-            Loader::new("system-icon", 1, move |key: &MediaKey| {
+            // Three threads: the network lane lets two reads run at once, so a server that doesn't
+            // answer for a program's icon or a type icon leaves one thread for the local disks.
+            Loader::new("system-icon", 3, move |key: &MediaKey| {
                 // Asked at the size it is drawn at (Windows then returns its hand-made small
                 // frame), and brought down to exactly that: drawn from a bigger bitmap the GPU
                 // samples every few source pixels and drops one-pixel lines.
@@ -2422,7 +2439,11 @@ impl MediaStore {
             .map_or_else(String::new, str::to_ascii_lowercase);
         // A folder's pictures key names the folder and has no size of a file the lane reads: its
         // candidates are checked one by one in [`folder_pictures`], over the limit skipped.
-        if key.kind == MediaKind::SystemIcon
+        // A program's icon is read from the .exe's embedded icon resource and goes through the
+        // lane, up to [`NET_MAX_PROGRAM_SOURCE`]. Shortcut and icon-file icons are read from the
+        // file itself (a shortcut from what it points at too), so they are never read from a
+        // share: they keep the type's icon, as with thumbnails off.
+        if (key.kind == MediaKind::SystemIcon && ext != "exe")
             || (key.kind != MediaKind::FolderPictures && over_network_limit(&ext, key.size))
         {
             return true;
@@ -3112,15 +3133,17 @@ mod shell_fallback_tests {
 
 /// The network limit: pictures and documents above [`NET_MAX_SOURCE`] aren't read from a share,
 /// while 3MF models are asked of Windows up to [`NET_MAX_3MF_SOURCE`] (its provider reads only the
-/// embedded thumbnail) and videos and audio files at any size.
+/// embedded thumbnail), programs (.exe) up to [`NET_MAX_PROGRAM_SOURCE`] (Windows reads only the
+/// embedded icon resource), shortcuts stay at [`NET_MAX_SOURCE`], and videos and audio files are
+/// asked at any size.
 #[cfg(test)]
 mod network_limit_tests {
-    use super::{NET_MAX_3MF_SOURCE, NET_MAX_SOURCE, over_network_limit};
+    use super::{NET_MAX_3MF_SOURCE, NET_MAX_PROGRAM_SOURCE, NET_MAX_SOURCE, over_network_limit};
     use arke_core::filetype::MAX_OVERSIZED_SOURCE;
 
     #[test]
-    fn only_3mf_models_and_media_pass_the_network_limit() {
-        for ext in ["png", "jpg", "docx", "xlsx", "stl", "pdf"] {
+    fn only_3mf_models_programs_and_media_pass_the_network_limit() {
+        for ext in ["png", "jpg", "docx", "xlsx", "stl", "pdf", "lnk"] {
             assert!(over_network_limit(ext, NET_MAX_SOURCE + 1), "{ext}");
             assert!(over_network_limit(ext, 900 << 20), "{ext}");
             assert!(!over_network_limit(ext, NET_MAX_SOURCE), "{ext}");
@@ -3130,6 +3153,11 @@ mod network_limit_tests {
         assert!(!over_network_limit("3mf", 20 << 20));
         assert!(!over_network_limit("3mf", MAX_OVERSIZED_SOURCE));
         assert!(over_network_limit("3mf", MAX_OVERSIZED_SOURCE + 1));
+        assert_eq!(NET_MAX_PROGRAM_SOURCE, MAX_OVERSIZED_SOURCE);
+        assert!(!over_network_limit("exe", NET_MAX_SOURCE + 1));
+        assert!(!over_network_limit("exe", 900 << 20));
+        assert!(!over_network_limit("exe", MAX_OVERSIZED_SOURCE));
+        assert!(over_network_limit("exe", MAX_OVERSIZED_SOURCE + 1));
         assert!(!over_network_limit("mp4", 900 << 20));
         assert!(!over_network_limit("mkv", 900 << 20));
         assert!(!over_network_limit("mp3", 900 << 20));

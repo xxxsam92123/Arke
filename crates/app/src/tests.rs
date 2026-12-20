@@ -351,6 +351,9 @@ struct FakeShell {
     /// Copies and moves count each item they were given as done, as Windows' engine does.
     counts_done: std::sync::atomic::AtomicBool,
     icons: Mutex<Vec<PathBuf>>,
+    /// While set, asking for a file's icon outside `C:` waits for a message on it (a server that
+    /// doesn't answer); icons on `C:` aren't held.
+    icon_gate: Mutex<Option<flume::Receiver<()>>>,
     /// Extensions asked for their registered type icon. Only `dwg` has one (a CAD program's).
     type_icons: Mutex<Vec<String>>,
     /// The sizes those type icons were asked at, in the same order.
@@ -2217,6 +2220,12 @@ impl Shell for FakeShell {
             "file_icon called on the UI thread"
         );
         self.icons.lock().push(path.to_path_buf());
+        let gate = self.icon_gate.lock().clone();
+        if let Some(gate) = gate
+            && !path.starts_with(r"C:\")
+        {
+            let _ = gate.recv();
+        }
         Some(arke_core::thumbs::Thumbnail {
             width: size,
             height: size,
