@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! Rendering for `Explorer`.
 //!
 //! - **Top bar** is drawn on the frame (transparent): back/forward/up, path, filter box, drag area,
@@ -7,7 +11,6 @@
 //!
 //! Only `theme` tokens are allowed (enforced by `tests::ui_code_uses_theme_tokens`).
 
-use rust_i18n::t;
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -21,7 +24,7 @@ use gpui::{
 use super::drop_policy::Role;
 use super::fold::RowLayout;
 use super::layout;
-use super::{DropPlace, TakesDrops as _};
+use super::{ColumnList as _, DropPlace, HoverList as _, TakesDrops as _};
 use super::{Explorer, ExplorerEvent, FocusOtherPane, GoBack, GoForward, ViewMode};
 use crate::a11y::A11yExt as _;
 use crate::theme::{self, UiFont as _};
@@ -35,13 +38,11 @@ pub(super) mod list;
 mod name_text;
 mod photo_scrubber;
 mod photos;
+pub(super) mod shells;
+pub(super) mod tag_marks;
 pub(super) mod toasts;
 
 pub(crate) use photo_scrubber::ScrubberState;
-
-/// Above this many selected items their totals aren't computed (total size, the preview's
-/// summary): only the count is shown
-pub(super) const SIZE_SUM_MAX: usize = 5_000;
 
 // ───────────────────────── Shared components ─────────────────────────
 
@@ -106,6 +107,8 @@ pub(crate) struct Measured {
     pub(super) pane_width: Pixels,
     /// Details (or search results) column geometry; `None` in the grid and the column view.
     pub(super) cols: Option<layout::Columns>,
+    /// Type is behind the other columns (`type_gives_way`).
+    pub(super) type_last: bool,
     /// Sideways scroll the header was drawn at in this render (`None`: no header), to redraw it
     /// if the list clamps its own.
     pub(super) header_x: Rc<Cell<Option<Pixels>>>,
@@ -136,6 +139,7 @@ impl Measured {
             fit: layout::Fit::default(),
             pane_width: theme::scaled_px(1000.),
             cols: None,
+            type_last: false,
             header_x: Rc::default(),
             ui_scale: 1.,
             grid_cols: 1,
@@ -165,6 +169,9 @@ pub(super) struct RowSlots {
     rest: super::path_bar::SlotWidth,
     /// What the row's layout was last logged with (`arke::fold` at debug level, #528).
     logged: Cell<Option<FoldLogged>>,
+    /// What the info and the tools were worked out to take in the frame the slots were last
+    /// measured in (none when the row was squeezed): what the path bar's room is moved by.
+    drawn: Cell<Option<f32>>,
 }
 
 impl RowSlots {
@@ -174,6 +181,7 @@ impl RowSlots {
             tools: super::path_bar::SlotWidth::default(),
             rest: super::path_bar::SlotWidth::default(),
             logged: Cell::new(None),
+            drawn: Cell::new(None),
         }
     }
 }
@@ -220,6 +228,7 @@ impl Explorer {
     /// needed (preview, parent, folder sizes).
     fn before_render(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.on_frame(window, cx);
+        self.follow_tag_drag(cx);
         // Before the columns are laid out: a zip has two of its own.
         self.sync_archive_facts();
         self.follow_localized(cx);
@@ -259,6 +268,9 @@ impl Explorer {
             .holds_name()
             .then(|| self.measured.cols.map(|c| c.name))
             .flatten();
+        if held_name.is_none() {
+            self.measured.type_last = self.type_gives_way();
+        }
         self.measured.cols = self.compute_columns(held_name);
         self.measured.header_x.set(None);
         self.poll_pending_create(cx);
@@ -267,6 +279,7 @@ impl Explorer {
         self.poll_too_big_ask(window, cx);
         self.poll_redirect_ask(window, cx);
         self.poll_admin_ask(window, cx);
+        self.poll_taken_name(window, cx);
         self.poll_properties_ask(window, cx);
         self.poll_conflict_ask(window, cx);
         self.schedule_notice_dismiss(cx);
@@ -278,7 +291,12 @@ impl Explorer {
         self.sync_folder_sizes(cx);
         self.sync_status_total();
         self.sync_asked_sizes();
+        self.count_selection(cx);
         self.sync_cloud_states(window, cx);
+        self.sync_version_marks(cx);
+        self.sync_program_marks(cx);
+        self.sync_tags(window, cx);
+        self.sync_menu_tags(window, cx);
     }
 }
 
@@ -318,6 +336,8 @@ impl Render for Explorer {
             .when(!self.marks_here() && crate::layout::marks::on(), |d| {
                 d.opacity(0.45)
             })
+            // Before what is on the items, whose own tooltips come first.
+            .child(self.render_hover_tip(cx))
             .child(
                 // The paper: the single sheet holding the list
                 div()
@@ -332,7 +352,7 @@ impl Render for Explorer {
                     .rounded(theme::r_paper())
                     .bg(theme::paper())
                     .shadow(theme::elev_2())
-                    .children(backdrop_layer())
+                    .children(super::backdrop::layer(window, cx))
                     // Split view: the active side's paper is faintly tinted too, under its rows,
                     // beside its accent edge (D779).
                     .children((self.pane.split && self.pane.active).then(active_tint))
@@ -344,6 +364,7 @@ impl Render for Explorer {
                             .min_h_0()
                             .child(
                                 div()
+                                    .relative()
                                     .flex()
                                     .flex_col()
                                     .flex_1()
@@ -362,12 +383,13 @@ impl Render for Explorer {
                                     // The status row under the list (`status_chip.rs`, #528):
                                     // the preview pane beside it runs to the paper's bottom,
                                     // its divider and details with it.
-                                    .children(self.render_status_row(cx)),
+                                    .children(self.render_status_row(window, cx)),
                             )
                             .children(self.render_preview_appearing(window, cx)),
                     )
                     .children((self.pane.split && self.pane.active).then(active_outline))
                     .children(searching.then(search_outline))
+                    .children(self.render_carried_tag(window, cx))
                     .children(self.render_toast_stack(cx)),
             )
             .children(self.render_floating(window, cx))
@@ -408,6 +430,7 @@ impl Explorer {
             .on_action(cx.listener(Self::unless_asking(Self::focus_search)))
             .on_action(cx.listener(Self::unless_asking(Self::focus_computer_search)))
             .on_action(cx.listener(Self::unless_asking(Self::toggle_search_mode)))
+            .on_action(cx.listener(Self::unless_asking(Self::on_run_custom)))
             .on_action(cx.listener(Self::unless_asking(Self::copy_as_path)))
             .on_action(cx.listener(Self::unless_asking(Self::add_to_shelf)))
             .on_action(cx.listener(Self::unless_asking(Self::toggle_hidden)))
@@ -419,6 +442,7 @@ impl Explorer {
             .on_action(cx.listener(Self::unless_asking(Self::copy_files)))
             .on_action(cx.listener(Self::unless_asking(Self::cut_files)))
             .on_action(cx.listener(Self::unless_asking(Self::paste_files)))
+            .on_action(cx.listener(Self::unless_asking(Self::paste_shortcut)))
             .on_action(cx.listener(Self::unless_asking(Self::delete_files)))
             .on_action(cx.listener(Self::unless_asking(Self::delete_permanently)))
             .on_action(cx.listener(Self::unless_asking(Self::undo_file_op)))
@@ -434,7 +458,7 @@ impl Explorer {
                 if this.confirm_dialog.is_open() {
                     return;
                 }
-                if this.pane.split {
+                if this.pane.beside {
                     cx.emit(ExplorerEvent::FocusOtherPane);
                 } else {
                     cx.propagate();
@@ -506,6 +530,7 @@ impl Explorer {
             // A split tab's preview pane is drawn once for the tab, not by each side.
             wants_preview: self.display.preview_pane && (!self.pane.split || self.columns_active()),
             preview_user: crate::prefs::preview_width(),
+            preview_room: crate::prefs::preview_room(),
             parent_w: Self::parent_column_width(),
             current_w: crate::prefs::view_column_width(crate::prefs::ViewColumn::Current),
             location_w: crate::prefs::width(crate::prefs::Col::Location),
@@ -673,27 +698,6 @@ impl Explorer {
         list.opacity(FLOOR + (1. - FLOOR) * crate::motion::ease_out(t))
             .into_any_element()
     }
-}
-
-/// Background image covering the list paper, drawn underneath (gpui reads and decodes it in the
-/// background). None if unset.
-fn backdrop_layer() -> Option<impl IntoElement> {
-    let (path, opacity) = theme::backdrop()?;
-    Some(
-        div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .rounded(theme::r_paper())
-            .overflow_hidden()
-            .opacity(opacity)
-            .child(
-                gpui::img(path)
-                    .size_full()
-                    .object_fit(gpui::ObjectFit::Cover),
-            ),
-    )
 }
 
 impl Explorer {

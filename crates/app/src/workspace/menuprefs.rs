@@ -1,8 +1,13 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! Settings › Context menu: the names of Arke's own menu entries, as the menu names them (the
 //! box of hidden entries of `menu_editor.rs` shows them), and the extra "Open with" programs.
 //!
-//! The rows of the "Open with" programs are Tab stops (#836): Delete removes the row the keyboard
-//! is on, as its Remove button does, and the keyboard goes on to the next row.
+//! The rows of the "Open with" programs are a list, one Tab stop that the arrows go along (#2013):
+//! Delete removes the row the keyboard is on, as its Remove button does, and the keyboard goes on
+//! to the next row (#836).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -12,12 +17,11 @@ use gpui::{
     AnyElement, App, ClickEvent, Context, Entity, FocusHandle, KeyBinding, SharedString, Window,
     actions, div, prelude::*,
 };
-use rust_i18n::t;
 
 use super::settings_panel::{Browse, SettingsEvent, SettingsPanel};
 use crate::a11y::A11yExt as _;
 use crate::assets::Icon;
-use crate::keynav::KeyStop as _;
+use crate::menu_entries::{EntryDef, entry_def};
 use crate::settings::{Settings, SettingsStore};
 use crate::text_input::TextInput;
 use crate::theme;
@@ -63,48 +67,54 @@ fn program_keys(s: &Settings) -> Vec<String> {
 }
 
 /// The keyboard on the programs' rows (#836), kept by the Settings page: each row's focus by its
-/// key, so the keyboard goes on to the next row after Delete.
+/// key, so the keyboard goes on to the next row after Delete, and the row the keyboard was last
+/// on: the rows are one Tab stop, the arrows go along them, as every list of rows in Settings
+/// (`keynav::list_stop`).
 #[derive(Clone, Default)]
 pub(in crate::workspace) struct RowKeys {
     focus: Rc<RefCell<HashMap<String, FocusHandle>>>,
+    last: Rc<RefCell<Option<String>>>,
 }
 
 impl RowKeys {
-    /// The focus of each row drawn now (its `keys`): the one it had, or a new Tab stop. Rows no
+    /// The focus of each row drawn now (its `keys`), the one Tab stops at among them. Rows no
     /// longer drawn let theirs go.
-    fn handles(&self, keys: &[String], cx: &mut App) -> Vec<FocusHandle> {
-        let mut focus = self.focus.borrow_mut();
-        focus.retain(|key, _| keys.contains(key));
-        keys.iter()
-            .map(|key| {
-                focus
-                    .entry(key.clone())
-                    .or_insert_with(|| cx.focus_handle().tab_index(0).tab_stop(true))
-                    .clone()
-            })
-            .collect()
+    pub(in crate::workspace) fn handles(
+        &self,
+        keys: &[String],
+        window: &Window,
+        cx: &mut App,
+    ) -> Rc<[FocusHandle]> {
+        let mut handles: Vec<FocusHandle> = {
+            let mut focus = self.focus.borrow_mut();
+            focus.retain(|key, _| keys.contains(key));
+            keys.iter()
+                .map(|key| {
+                    focus
+                        .entry(key.clone())
+                        .or_insert_with(|| cx.focus_handle().tab_index(0))
+                        .clone()
+                })
+                .collect()
+        };
+        let mut last = self.last.borrow_mut();
+        crate::keynav::list_stop(keys, &mut handles, &mut last, window, cx);
+        handles.into()
     }
 }
 
-/// `row` as a row the keyboard stops on (see the module docs), read by screen readers as an item
-/// named `name`. `page`: where the keyboard goes when the last row is removed.
-fn keyed_row(
+/// `row`, row `at` of a list (the programs, the user's commands) whose rows' focus are `stops`,
+/// read by screen readers as an item named `name`; Delete runs `remove`.
+pub(in crate::workspace) fn keyed_row(
     row: gpui::Stateful<gpui::Div>,
-    (key, name): (&str, SharedString),
-    focus: &FocusHandle,
-    (rows, page): (&RowKeys, &FocusHandle),
+    name: SharedString,
+    (stops, at): (&Rc<[FocusHandle]>, usize),
+    remove: impl Fn(&mut Window, &mut App) + 'static,
 ) -> gpui::Stateful<gpui::Div> {
-    let remove = {
-        let (rows, page, key) = (rows.clone(), page.clone(), key.to_owned());
-        move |_: &RemoveRow, window: &mut Window, cx: &mut App| {
-            remove_row(&key, (&rows, &page), window, cx);
-        }
-    };
-    row.a11y(gpui::Role::ListItem, name)
-        .track_focus(focus)
-        .key_stop()
+    let row = row.a11y(gpui::Role::ListItem, name);
+    crate::keynav::list_row(row, Rc::clone(stops), at, crate::keynav::RowFocus::Ring)
         .key_context(ROW_CONTEXT)
-        .on_action(remove)
+        .on_action(move |_: &RemoveRow, window: &mut Window, cx: &mut App| remove(window, cx))
 }
 
 /// Delete on the program `key`: removes it, and puts the keyboard on the row after it, or the one
@@ -136,91 +146,10 @@ fn remove_row(
     window.focus(next.as_ref().unwrap_or(page), cx);
 }
 
-/// One of Arke's menu entries: its key, icon and the menu's own words for it.
-pub(crate) struct MenuPref {
-    /// Its key (`menu_layout::ENTRIES`).
-    pub(crate) key: &'static str,
-    icon: Icon,
-    /// Locale keys of the menu's own labels for this entry, joined with " / " when one entry
-    /// covers several rows of the menu (#655): the name reads as the menu does.
-    label: &'static [&'static str],
-}
-
-/// The locale key of the menu's row that shows an item in the system's file manager, as
-/// `explorer::menu::reveal_in_file_manager_label` picks it: File Explorer's name on Windows.
-const REVEAL: &str = if cfg!(target_os = "linux") {
-    "menu.reveal_in_file_manager"
-} else {
-    "menu.reveal_in_explorer"
-};
-
-const fn entry(key: &'static str, icon: Icon, label: &'static [&'static str]) -> MenuPref {
-    MenuPref { key, icon, label }
-}
-
-/// The entries, in `menu_layout::ENTRIES`' order.
-pub(crate) const MENU_PREFS: &[MenuPref] = &[
-    entry("open", Icon::Open, &["menu.open"]),
-    entry("new_tab", Icon::TabOpen, &["menu.open_in_new_tab"]),
-    entry("new", Icon::Plus, &["menu.new"]),
-    entry(
-        "view",
-        Icon::ViewList,
-        &["menu.view", "settings.sort_by", "menu.refresh"],
-    ),
-    entry("search_folder", Icon::Search, &["menu.search_in_folder"]),
-    entry(
-        "pin",
-        Icon::Pin,
-        &["sidebar.add_favorite", "sidebar.remove_favorite"],
-    ),
-    entry("terminal", Icon::Terminal, &["menu.open_terminal"]),
-    entry("extract", Icon::Zip, &["menu.extract_here"]),
-    entry("archive", Icon::Zip, &["menu.compress"]),
-    entry("set_background", Icon::Image, &["menu.set_background"]),
-    entry("import_settings", Icon::Settings, &["menu.import_settings"]),
-    entry(
-        "move_new_folder",
-        Icon::FolderPlus,
-        &["menu.move_to_new_folder"],
-    ),
-    entry(
-        "panes",
-        Icon::Copy,
-        &["menu.copy_to_other_pane", "menu.move_to_other_pane"],
-    ),
-    entry("new_window", Icon::External, &["menu.open_new_window"]),
-    entry(
-        "target",
-        Icon::Folder,
-        &["menu.go_to_link_target", "menu.open_file_location"],
-    ),
-    entry("open_with", Icon::OpenWith, &["menu.open_with_menu"]),
-    entry("shelf", Icon::Shelf, &["menu.add_to_shelf"]),
-    entry(
-        "cloud",
-        Icon::Cloud,
-        &["menu.keep_on_device", "menu.free_up_space"],
-    ),
-    entry("copy_path", Icon::CopyPath, &["menu.copy_path"]),
-    entry(
-        "relative_path",
-        Icon::CopyPath,
-        &["menu.copy_relative_path"],
-    ),
-    entry("reveal", Icon::Explorer, &[REVEAL]),
-    entry("properties", Icon::Info, &["menu.properties"]),
-    entry("more_options", Icon::Menu, &["menu.more_options"]),
-    entry("cut", Icon::Cut, &["menu.cut"]),
-    entry("copy", Icon::Copy, &["menu.copy"]),
-    entry("rename", Icon::Rename, &["menu.rename"]),
-    entry("delete", Icon::Trash, &["menu.delete"]),
-];
-
 /// The icon and name of entry `key`, as the menu names it.
 pub(crate) fn entry_name(key: &str) -> Option<(Icon, String)> {
-    let pref = MENU_PREFS.iter().find(|p| p.key == key)?;
-    Some((pref.icon, label(pref)))
+    let entry = entry_def(key)?;
+    Some((entry.icon, label_in(entry, &rust_i18n::locale())))
 }
 
 /// Context menu section: the extra "Open with" programs (the order of the menus is arranged on a
@@ -244,10 +173,10 @@ fn open_with_card(
     window: &Window,
     cx: &mut Context<SettingsPanel>,
 ) -> AnyElement {
-    let mut rows: Vec<AnyElement> = Vec::new();
+    let mut programs: Vec<AnyElement> = Vec::new();
     let names = program_keys(s);
-    let focus = keys.0.handles(&names, cx);
-    for (ix, ((exe, key), focus)) in s.open_with_extra.iter().zip(&names).zip(focus).enumerate() {
+    let stops = keys.0.handles(&names, window, cx);
+    for (ix, (exe, key)) in s.open_with_extra.iter().zip(&names).enumerate() {
         let remove = exe.clone();
         let button =
             crate::components::Button::new(EXTRA_IDS[ix], t!("openwith.remove").into_owned())
@@ -267,12 +196,30 @@ fn open_with_card(
                     let key = key.clone();
                     move || format!("openwith-row {key}")
                 }),
-            (key.as_str(), name.clone().into()),
-            &focus,
-            keys,
+            name.clone().into(),
+            (&stops, ix),
+            {
+                // Where the keyboard goes when the last row is removed: the page.
+                let (rows, page, key) = (keys.0.clone(), keys.1.clone(), key.clone());
+                move |window, cx| remove_row(&key, (&rows, &page), window, cx)
+            },
         );
+        programs.push(
+            el.when(ix > 0, |d| d.border_t_1().border_color(theme::line()))
+                .child(app_row(name, Some(key.clone()), button))
+                .into_any_element(),
+        );
+    }
+    // The programs are one list for screen readers, as for the keyboard.
+    let mut rows: Vec<AnyElement> = Vec::new();
+    if !programs.is_empty() {
         rows.push(
-            el.child(app_row(name, Some(key.clone()), button))
+            div()
+                .id("openwith-list")
+                .a11y(gpui::Role::List, t!("openwith.title"))
+                .flex()
+                .flex_col()
+                .children(programs)
                 .into_any_element(),
         );
     }
@@ -354,22 +301,15 @@ fn menu_label(key: &str, locale: &str) -> String {
 }
 
 /// The entry's name: the menu's own words (#655).
-fn label_in(pref: &MenuPref, locale: &str) -> String {
-    pref.label
-        .iter()
+fn label_in(entry: &EntryDef, locale: &str) -> String {
+    (entry.labels.iter())
         .map(|key| menu_label(key, locale))
         .collect::<Vec<_>>()
         .join(" / ")
 }
 
-fn label(pref: &MenuPref) -> String {
-    label_in(pref, &rust_i18n::locale())
-}
-
 #[cfg(test)]
 mod tests {
-    use crate::menu_layout::ENTRIES;
-
     /// Each entry's name is made of labels the real menu builds with the same keys, so the names
     /// and the menu can't drift apart (#655), and reads as them in every language.
     #[test]
@@ -379,21 +319,27 @@ mod tests {
         let menu = [
             include_str!("../explorer/menu/build.rs"),
             include_str!("../explorer/menu/open_with.rs"),
+            include_str!("../explorer/menu/tags.rs"),
             include_str!("../explorer/menu.rs"),
+            // The rows of a place's menu, and the samples Settings draws.
+            include_str!("../explorer/menu/sample.rs"),
+            include_str!("sidebar/menu.rs"),
         ]
         .concat();
-        for pref in super::MENU_PREFS {
-            assert!(!pref.label.is_empty(), "{}", pref.key);
-            for key in pref.label {
+        for pref in crate::menu_entries::ENTRY_DEFS {
+            assert!(!pref.labels.is_empty(), "{}", pref.key);
+            for key in pref.labels {
+                // "Paste into folder" only names the entry: the row reads "Paste", as the empty
+                // space's does, which this name tells apart from it.
                 assert!(
-                    menu.contains(&format!("t!(\"{key}\"")),
+                    *key == "menu.paste_into" || menu.contains(&format!("t!(\"{key}\"")),
                     "{}: the menu has no row named {key}",
                     pref.key
                 );
             }
             for locale in arke_lang::codes() {
                 let parts: Vec<String> = pref
-                    .label
+                    .labels
                     .iter()
                     .map(|key| super::menu_label(key, locale))
                     .collect();
@@ -412,12 +358,5 @@ mod tests {
                 );
             }
         }
-    }
-
-    /// Every entry of the layout has its name, in the layout's order.
-    #[test]
-    fn every_entry_has_its_name() {
-        let keys: Vec<&str> = super::MENU_PREFS.iter().map(|p| p.key).collect();
-        assert_eq!(keys, ENTRIES);
     }
 }
