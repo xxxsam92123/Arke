@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! arke-core: platform-independent directory model, sorting, filtering, search,
 //! thumbnail decoding and the background directory service.
 //! No UI framework and no direct Windows API calls (only std and notify), with two exceptions:
@@ -105,6 +109,7 @@ pub mod collate;
 pub mod compare;
 pub mod content;
 pub mod dirsize;
+pub mod droppable;
 pub mod entry;
 pub mod failure;
 #[cfg(any(test, feature = "test-support"))]
@@ -129,14 +134,19 @@ pub mod link;
 pub mod loader;
 pub mod media_info;
 pub mod model;
+#[cfg(unix)]
+pub mod mounts;
 pub mod name_words;
 pub mod net;
 pub mod once;
+pub mod pace;
 pub mod path;
+pub mod path_set;
 pub mod pdf_text;
 pub mod photo_meta;
 mod pinyin;
 pub mod rank;
+pub mod recent;
 pub mod remote;
 pub mod scrub;
 pub mod search;
@@ -144,16 +154,20 @@ pub mod selection;
 pub mod service;
 pub mod site;
 pub mod sort;
+pub mod tags;
 pub mod takeover;
 pub mod thumb_cache;
 pub mod thumbs;
 pub mod time;
 pub mod timeline;
+#[cfg(target_family = "wasm")]
+pub mod told;
 pub mod tree;
 #[cfg(target_os = "linux")]
 mod tree_watch;
 pub mod typeahead;
 pub mod url_shortcut;
+pub mod vcs;
 pub mod verify;
 pub mod watches;
 #[cfg(windows)]
